@@ -9,10 +9,22 @@ from tqdm import tqdm
 from xense0vla.utils import helper
 
 from .dataset_list import get_all_tasks, sample_frame_indices
-from .robot_dataset import VLADataset
+from .robot_dataset import GROUPED_DECODE_MAX_FRAMES, VLADataset, decode_grouped_video_requests
 
 
 logger = helper.create_logger(__name__)
+
+_DETERMINISTIC_FETCH_ERRORS = (KeyError, TypeError, AssertionError, AttributeError, NotImplementedError)
+
+
+def _attach_rep_id(item, data_name: str):
+    if isinstance(item, list):
+        if len(item) != 1:
+            raise ValueError("Expected a single item from the dataset.")
+        item[0]["rep_id"] = data_name
+    else:
+        item["rep_id"] = data_name
+    return item
 
 
 class MultiVLADataset(Dataset):
@@ -100,6 +112,7 @@ class MultiVLADataset(Dataset):
             logger.info(f"Dataset {repo_id}: sampling_ratio={ratio:g}, frames={raw_count} -> {sampled_count}")
         self.dataset_start_index = dataset_start_index
         self._num_frames = start_index
+        self._has_video_inputs = any(d.dataset._has_video_inputs() for d in self._datasets)
 
     @property
     def num_frames(self) -> int:
@@ -119,7 +132,7 @@ class MultiVLADataset(Dataset):
     def __len__(self):
         return self.num_frames
 
-    def getdata(self, idx: int) -> dict[str, torch.Tensor]:
+    def _locate_dataset(self, idx: int) -> tuple[VLADataset, int]:
         if idx < 0 or idx >= len(self):
             raise IndexError(f"Index {idx} out of bounds.")
         # Determine which dataset to get an item from based on the index.
@@ -128,20 +141,82 @@ class MultiVLADataset(Dataset):
         local_idx = idx - self.dataset_start_index[dataset_idx]
         frame_indices = self.frame_indices[dataset_idx]
         native_idx = local_idx if frame_indices is None else int(frame_indices[local_idx])
+        return dataset, native_idx
+
+    def getdata(self, idx: int) -> dict[str, torch.Tensor]:
+        dataset, native_idx = self._locate_dataset(idx)
         item = dataset.getitem(native_idx)
-
-        if isinstance(item, list):
-            if len(item) != 1:
-                raise ValueError("Expected a single item from the dataset.")
-            item[0]["rep_id"] = dataset.data_name
-        else:
-            item["rep_id"] = dataset.data_name
-
-        return item
+        return _attach_rep_id(item, dataset.data_name)
 
     def __getitems__(self, indices):
-        """Keep camera processing and augmentation in sampler order."""
-        return [self[int(index)] for index in indices]
+        """Batch-decode shared video files in frame-budgeted chunks while preserving sampler order."""
+        index_list = [int(index) for index in indices]
+        if len(index_list) <= 1 or not self._has_video_inputs:
+            return [self[index] for index in index_list]
+
+        total_len = len(self)
+        for index in index_list:
+            if index < 0 or index >= total_len:
+                raise IndexError(f"Index {index} out of bounds.")
+
+        items = []
+        prepared: dict[int, tuple[VLADataset, dict]] = {}
+        requests_by_slot: dict[int, list] = {}
+        failed_slots: set[int] = set()
+        chunk_indices: list[int] = []
+        chunk_frames = 0
+
+        def flush_chunk() -> None:
+            nonlocal chunk_frames
+            if not chunk_indices:
+                return
+            decoded_by_slot, decode_failed = decode_grouped_video_requests(requests_by_slot)
+            failed_slots.update(decode_failed)
+            for slot_idx, index in enumerate(chunk_indices):
+                if slot_idx in failed_slots:
+                    prepared.pop(slot_idx, None)
+                    items.append(self[index])
+                    continue
+                dataset, raw_item = prepared.pop(slot_idx)
+                try:
+                    raw_item = dataset.dataset._finalize_item(raw_item, decoded_by_slot.pop(slot_idx, None))
+                    item = dataset.transform_raw_item(raw_item)
+                    items.append(_attach_rep_id(item, dataset.data_name))
+                except _DETERMINISTIC_FETCH_ERRORS:
+                    raise
+                except Exception:
+                    items.append(self[index])
+            prepared.clear()
+            requests_by_slot.clear()
+            failed_slots.clear()
+            chunk_indices.clear()
+            chunk_frames = 0
+
+        for index in index_list:
+            dataset, native_idx = self._locate_dataset(index)
+            if not chunk_indices and not dataset.dataset._has_video_inputs():
+                items.append(self[index])
+                continue
+            slot_idx = len(chunk_indices)
+            chunk_indices.append(index)
+            try:
+                raw_item, video_requests = dataset.dataset._prepare_item_and_video_requests(native_idx)
+            except _DETERMINISTIC_FETCH_ERRORS:
+                raise
+            except Exception:
+                failed_slots.add(slot_idx)
+                continue
+            prepared[slot_idx] = (dataset, raw_item)
+            if video_requests:
+                requests_by_slot[slot_idx] = video_requests
+                chunk_frames += sum(len(req.query_ts) for req in video_requests)
+            else:
+                chunk_frames += max(1, len(dataset.dataset.selected_camera_keys))
+            if chunk_frames >= GROUPED_DECODE_MAX_FRAMES:
+                flush_chunk()
+
+        flush_chunk()
+        return items
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
 
@@ -154,7 +229,7 @@ class MultiVLADataset(Dataset):
         while attempts < max_retries:
             try:
                 return self.getdata(cur)
-            except (KeyError, TypeError, AssertionError, AttributeError, NotImplementedError):
+            except _DETERMINISTIC_FETCH_ERRORS:
                 # Deterministic schema/config/code bugs must fail fast instead of
                 # silently dropping sub-datasets and skewing sampling weights.
                 raise

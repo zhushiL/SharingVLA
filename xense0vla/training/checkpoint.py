@@ -141,7 +141,7 @@ class TrainingCheckpoint:
         self.model_assets = model_assets
         self.writer = writer
         self.Checkpointer = checkpointer
-        self._export_gloo_group = None
+        self._checkpoint_group = None
         self.last_restored_path: Optional[Path] = None
 
     def is_saved_in_output_dir(self, step: int) -> bool:
@@ -166,24 +166,26 @@ class TrainingCheckpoint:
         else:
             complete = [False]
         if dist.is_initialized():
-            dist.broadcast_object_list(complete, src=0)
+            dist.broadcast_object_list(complete, src=0, group=self._get_checkpoint_group())
         return bool(complete[0])
 
-    def _get_export_sync_group(self):
-        if not dist.is_initialized() or dist.get_world_size() <= 1:
+    def _get_checkpoint_group(self):
+        """Keep DCP plans, write results and export status on the CPU."""
+        if not dist.is_initialized():
             return None
-        if self._export_gloo_group is None:
+        if self._checkpoint_group is None:
             try:
-                self._export_gloo_group = dist.new_group(
+                self._checkpoint_group = dist.new_group(
                     backend="gloo",
                     timeout=timedelta(hours=2),
                 )
             except Exception as exc:
                 logger.warning_rank0(
-                    f"Falling back to default process group for export sync ({exc!r})."
+                    f"Using the default process group for checkpoint communication "
+                    f"because Gloo initialization failed ({exc!r})."
                 )
-                return None
-        return self._export_gloo_group
+                self._checkpoint_group = dist.group.WORLD
+        return self._checkpoint_group
 
     def export_deployment_checkpoint(self, checkpoint_path: str) -> None:
         """Export BF16 model-only weights and fail every rank together."""
@@ -191,7 +193,7 @@ class TrainingCheckpoint:
         failure = [None]
         local_error = None
         hf_path = None
-        sync_group = self._get_export_sync_group()
+        sync_group = self._get_checkpoint_group()
         if self.args.train.global_rank == 0:
             try:
                 hf_path = export_hf_checkpoint(
@@ -216,7 +218,8 @@ class TrainingCheckpoint:
     def save(self, step: int) -> None:
         """Save resumable DCP state, then always export its standalone hf_ckpt."""
 
-        helper.empty_cache()
+        helper.print_device_mem_info(f"Step {step} before DCP save")
+        group = self._get_checkpoint_group()
         checkpoint_path = os.path.join(
             self.args.train.save_checkpoint_path,
             f"global_step_{step}",
@@ -240,24 +243,31 @@ class TrainingCheckpoint:
             self.args.train.save_checkpoint_path,
             state,
             global_steps=step,
+            process_group=group,
         )
-        dist.barrier()
+        dist.barrier(group=group)
+        helper.print_device_mem_info(f"Step {step} after DCP save")
         logger.info_rank0(
             f"Distributed training checkpoint saved at {checkpoint_path} successfully!"
         )
         self.export_deployment_checkpoint(checkpoint_path)
+        helper.print_device_mem_info(f"Step {step} after HF export")
 
     def restore(self, candidates):
         if not candidates:
             logger.info_rank0("Starting training from scratch.")
             return 0, 0, 0
 
+        group = self._get_checkpoint_group()
         failures = []
         for path in candidates:
             state = {"model": self.model, "optimizer": self.optimizer, "extra_state": {}}
             error = None
             try:
-                self.Checkpointer.load(path, state, allow_partial_load=self.args.train.allow_partial_checkpoint)
+                self.Checkpointer.load(
+                    path, state, process_group=group,
+                    allow_partial_load=self.args.train.allow_partial_checkpoint,
+                )
                 extra = state["extra_state"]
                 global_step = extra["global_step"]
                 epoch, step = divmod(global_step, self.args.train.train_steps)
@@ -277,8 +287,8 @@ class TrainingCheckpoint:
 
             # A missing per-rank dataloader/RNG file must send every rank to
             # the same next candidate before any new DCP collective starts.
-            errors = [None] * dist.get_world_size()
-            dist.all_gather_object(errors, error)
+            errors = [None] * dist.get_world_size(group=group)
+            dist.all_gather_object(errors, error, group=group)
             if any(errors):
                 detail = next(message for message in errors if message)
                 failures.append((str(path), detail))

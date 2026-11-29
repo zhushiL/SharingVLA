@@ -10,7 +10,6 @@ import torch
 
 from xense0vla.checkpoint import ckpt_to_state_dict
 from xense0vla.models import save_model_weights
-from xense0vla.utils import helper
 from xense0vla.utils.runtime_assets import bundle_runtime_assets
 
 
@@ -103,7 +102,6 @@ def export_hf_checkpoint(
         del state_dict
         if os.path.exists(tmp_dir):
             shutil.rmtree(tmp_dir, ignore_errors=True)
-        helper.empty_cache()
 
 
 __all__ = ["export_hf_checkpoint"]

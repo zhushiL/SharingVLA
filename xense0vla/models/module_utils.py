@@ -430,6 +430,7 @@ def save_model_weights(
     is_sharded, total_size, weight_map = _get_shard_info(state_dict, save_dtype, shard_size, safe_serialization)
     full_state_dict = OrderedDict()
     prev_file_name = None
+    shard_has_cuda = False
     for name, tensor in state_dict.items():
         if hasattr(tensor.data, "full_tensor"):  # dtensor
             tensor = tensor.data.full_tensor()
@@ -444,10 +445,14 @@ def save_model_weights(
                 _save_state_dict(full_state_dict, os.path.join(output_dir, prev_file_name), safe_serialization)
                 full_state_dict = OrderedDict()
 
-            empty_cache()
+            if shard_has_cuda:
+                empty_cache()
+                shard_has_cuda = False
             if global_rank is not None and dist.is_initialized():  # avoid process hanging
                 torch.cuda.synchronize()
                 dist.barrier()
+
+        shard_has_cuda = shard_has_cuda or tensor.is_cuda
 
         if global_rank is None or global_rank == 0:
             full_state_dict[name] = tensor.detach().cpu()

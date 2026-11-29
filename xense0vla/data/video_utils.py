@@ -31,7 +31,8 @@ from collections import OrderedDict
 from PIL import Image
 
 _TORCHCODEC_AVAILABLE: bool | None = None
-_DECODER_CACHE_MAX_SIZE = 32
+_DECODER_CACHE_MAX_SIZE = 64
+_TORCHCODEC_NUM_FFMPEG_THREADS = 1
 _DECODER_CACHE_PID: int | None = None
 _DECODER_CACHE: OrderedDict[tuple[str, str], Any] = OrderedDict()
 
@@ -57,7 +58,12 @@ def _get_torchcodec_decoder(video_path: Path | str, device: str):
 
     from torchcodec.decoders import VideoDecoder
 
-    decoder = VideoDecoder(video_path, device=device, seek_mode="approximate")
+    decoder = VideoDecoder(
+        video_path,
+        device=device,
+        num_ffmpeg_threads=_TORCHCODEC_NUM_FFMPEG_THREADS,
+        seek_mode="approximate",
+    )
     _DECODER_CACHE[key] = decoder
     if len(_DECODER_CACHE) > _DECODER_CACHE_MAX_SIZE:
         _DECODER_CACHE.popitem(last=False)
@@ -233,16 +239,17 @@ def decode_video_frames_torchvision(
 
     effective_tol = _effective_tolerance_s(query_ts, tolerance_s)
     is_within_tol = min_ < effective_tol
-    assert is_within_tol.all(), (
-        f"One or several query timestamps unexpectedly violate the tolerance ({min_[~is_within_tol]} > {tolerance_s=})."
-        "It means that the closest frame that can be loaded from the video is too far away in time."
-        "This might be due to synchronization issues with timestamps during data collection."
-        "To be safe, we advise to ignore this item during training."
-        f"\nqueried timestamps: {query_ts}"
-        f"\nloaded timestamps: {loaded_ts}"
-        f"\nvideo: {video_path}"
-        f"\nbackend: {backend}"
-    )
+    if not is_within_tol.all():
+        raise ValueError(
+            f"One or several query timestamps unexpectedly violate the tolerance ({min_[~is_within_tol]} > {tolerance_s=})."
+            "It means that the closest frame that can be loaded from the video is too far away in time."
+            "This might be due to synchronization issues with timestamps during data collection."
+            "To be safe, we advise to ignore this item during training."
+            f"\nqueried timestamps: {query_ts}"
+            f"\nloaded timestamps: {loaded_ts}"
+            f"\nvideo: {video_path}"
+            f"\nbackend: {backend}"
+        )
 
     # get closest frames to the query timestamps
     closest_frames = torch.stack([loaded_frames[idx] for idx in argmin_])
@@ -257,6 +264,101 @@ def decode_video_frames_torchvision(
 
     assert len(timestamps) == len(closest_frames)
     return closest_frames
+
+
+def decode_video_frames_grouped_torchcodec(
+    video_path: Path | str,
+    timestamp_groups: Sequence[Sequence[float]],
+    tolerance_s: float,
+    device: str = "cpu",
+    log_loaded_timestamps: bool = False,
+) -> list[torch.Tensor]:
+    """Decode multiple timestamp requests from one video in a single sorted TorchCodec call.
+
+    Sorting all unique frame indices across the batch lets FFmpeg advance
+    monotonically and reuse GOP decodes across samples hitting the same video
+    file, while keeping each group's tolerance validation strictly isolated.
+    """
+    if not timestamp_groups:
+        return []
+
+    decoder = _get_torchcodec_decoder(video_path, device=device)
+    metadata = decoder.metadata
+    average_fps = metadata.average_fps
+    begin_stream_seconds = float(getattr(metadata, "begin_stream_seconds", 0.0) or 0.0)
+    num_frames = getattr(metadata, "num_frames", None)
+
+    parsed_groups: list[tuple[list[int], list[float]]] = []
+    all_unique_set: set[int] = set()
+    for timestamps in timestamp_groups:
+        frame_indices, query_timestamps = _timestamps_to_frame_indices(
+            timestamps,
+            average_fps,
+            num_frames,
+            begin_stream_seconds=begin_stream_seconds,
+        )
+        if not query_timestamps:
+            raise ValueError(f"Video decoding requires at least one timestamp for {video_path}.")
+        parsed_groups.append((frame_indices, query_timestamps))
+        all_unique_set.update(frame_indices)
+
+    # Deduplicate and sort frame indices monotonically so TorchCodec/FFmpeg
+    # avoids backwards seeks and shares GOP decoding across samples in the batch.
+    all_unique_indices = sorted(all_unique_set)
+    frames_batch = decoder.get_frames_at(indices=all_unique_indices)
+
+    index_to_frame: dict[int, torch.Tensor] = {}
+    index_to_pts: dict[int, float] = {}
+    for frame_idx, frame, pts in zip(all_unique_indices, frames_batch.data, frames_batch.pts_seconds, strict=True):
+        index_to_frame[frame_idx] = frame
+        index_to_pts[frame_idx] = pts.item()
+        if log_loaded_timestamps:
+            logging.info(f"Frame loaded at timestamp={pts:.4f}")
+
+    results: list[torch.Tensor] = []
+    for frame_indices, query_timestamps in parsed_groups:
+        # Validate each group strictly against its own requested unique frames so
+        # grouping across samples can never relax per-sample tolerance checks.
+        group_unique_indices = list(dict.fromkeys(frame_indices))
+        loaded_frames = [index_to_frame[idx] for idx in group_unique_indices]
+        loaded_ts_list = [index_to_pts[idx] for idx in group_unique_indices]
+
+        query_ts = torch.tensor(query_timestamps, dtype=torch.float64)
+        loaded_ts = torch.tensor(loaded_ts_list, dtype=torch.float64)
+
+        # compute distances between each query timestamp and loaded timestamps
+        dist = torch.cdist(query_ts[:, None], loaded_ts[:, None], p=1)
+        min_, argmin_ = dist.min(1)
+
+        effective_tol = _effective_tolerance_s(query_ts, tolerance_s)
+        is_within_tol = min_ < effective_tol
+        if not is_within_tol.all():
+            raise ValueError(
+                f"One or several query timestamps unexpectedly violate the tolerance ({min_[~is_within_tol]} > {tolerance_s=})."
+                "It means that the closest frame that can be loaded from the video is too far away in time."
+                "This might be due to synchronization issues with timestamps during data collection."
+                "To be safe, we advise to ignore this item during training."
+                f"\nqueried timestamps: {query_ts}"
+                f"\nloaded timestamps: {loaded_ts}"
+                f"\nvideo: {video_path}"
+            )
+
+        # get closest frames to the query timestamps (torch.stack allocates
+        # fresh storage so samples do not pin the combined frames_batch buffer)
+        closest_frames = torch.stack([loaded_frames[idx] for idx in argmin_])
+        closest_ts = loaded_ts[argmin_]
+
+        if log_loaded_timestamps:
+            logging.info(f"{closest_ts=}")
+
+        # Keep image tensors in uint8 [0,255]. Qwen-VL image processors rescale
+        # internally; returning float [0,1] here would be rescaled a second time.
+        closest_frames = closest_frames.type(torch.uint8)
+
+        assert len(query_timestamps) == len(closest_frames)
+        results.append(closest_frames)
+
+    return results
 
 
 def decode_video_frames_torchcodec(
@@ -276,64 +378,13 @@ def decode_video_frames_torchcodec(
     and all subsequent frames until reaching the requested frame. The number of key frames in a video
     can be adjusted during encoding to take into account decoding time and video size in bytes.
     """
-
-    decoder = _get_torchcodec_decoder(video_path, device=device)
-    metadata = decoder.metadata
-    average_fps = metadata.average_fps
-    begin_stream_seconds = float(getattr(metadata, "begin_stream_seconds", 0.0) or 0.0)
-    num_frames = getattr(metadata, "num_frames", None)
-    frame_indices, query_timestamps = _timestamps_to_frame_indices(
-        timestamps,
-        average_fps,
-        num_frames,
-        begin_stream_seconds=begin_stream_seconds,
-    )
-
-    # Deduplicate clamped frame indices (common at episode starts with history
-    # offsets) so repeated frames are decoded once instead of multiple times.
-    unique_indices = list(dict.fromkeys(frame_indices))
-    frames_batch = decoder.get_frames_at(indices=unique_indices)
-
-    loaded_frames = []
-    loaded_ts = []
-    for frame, pts in zip(frames_batch.data, frames_batch.pts_seconds, strict=False):
-        loaded_frames.append(frame)
-        loaded_ts.append(pts.item())
-        if log_loaded_timestamps:
-            logging.info(f"Frame loaded at timestamp={pts:.4f}")
-
-    query_ts = torch.tensor(query_timestamps, dtype=torch.float64)
-    loaded_ts = torch.tensor(loaded_ts, dtype=torch.float64)
-
-    # compute distances between each query timestamp and loaded timestamps
-    dist = torch.cdist(query_ts[:, None], loaded_ts[:, None], p=1)
-    min_, argmin_ = dist.min(1)
-
-    effective_tol = _effective_tolerance_s(query_ts, tolerance_s)
-    is_within_tol = min_ < effective_tol
-    assert is_within_tol.all(), (
-        f"One or several query timestamps unexpectedly violate the tolerance ({min_[~is_within_tol]} > {tolerance_s=})."
-        "It means that the closest frame that can be loaded from the video is too far away in time."
-        "This might be due to synchronization issues with timestamps during data collection."
-        "To be safe, we advise to ignore this item during training."
-        f"\nqueried timestamps: {query_ts}"
-        f"\nloaded timestamps: {loaded_ts}"
-        f"\nvideo: {video_path}"
-    )
-
-    # get closest frames to the query timestamps
-    closest_frames = torch.stack([loaded_frames[idx] for idx in argmin_])
-    closest_ts = loaded_ts[argmin_]
-
-    if log_loaded_timestamps:
-        logging.info(f"{closest_ts=}")
-
-    # Keep image tensors in uint8 [0,255]. Qwen-VL image processors rescale
-    # internally; returning float [0,1] here would be rescaled a second time.
-    closest_frames = closest_frames.type(torch.uint8)
-
-    assert len(timestamps) == len(closest_frames)
-    return closest_frames
+    return decode_video_frames_grouped_torchcodec(
+        video_path=video_path,
+        timestamp_groups=[timestamps],
+        tolerance_s=tolerance_s,
+        device=device,
+        log_loaded_timestamps=log_loaded_timestamps,
+    )[0]
 
 
 def encode_video_frames(

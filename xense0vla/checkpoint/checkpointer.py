@@ -93,6 +93,8 @@ class CheckpointerBase(ABC):
         cls,
         path: str,
         state: Dict[str, Any],
+        global_steps: int = None,
+        process_group=None,
     ):
         return
 
@@ -101,6 +103,7 @@ class CheckpointerBase(ABC):
         cls,
         path: str,
         state: Dict[str, Any],
+        process_group=None,
         allow_partial_load: bool = False,
     ):
         return
@@ -111,22 +114,13 @@ class DistributedCheckpointer(CheckpointerBase):
     Distributed checkpointer for torch.distributed.checkpoint
     """
 
-    _async_futures: list = []
-
-    @classmethod
-    def wait_async_saves(cls) -> None:
-        """Block until all previously scheduled asynchronous DCP saves finish."""
-        while cls._async_futures:
-            future = cls._async_futures.pop(0)
-            future.result()
-
     @classmethod
     def save(
         cls,
         path: str,
         state: Dict[str, Any],
         global_steps: int = None,
-        save_async=False,
+        process_group=None,
     ) -> None:
         """
         save training state to distributed checkpoint
@@ -135,12 +129,11 @@ class DistributedCheckpointer(CheckpointerBase):
             path: path to save checkpoint
             state: state to save
             global_steps: global steps
-            save_async: whether to save asynchronously
+            process_group: process group used to coordinate checkpoint writes
         return:
             None
         """
 
-        cls.wait_async_saves()
         checkpoint_dir = f"{path}/global_step_{global_steps}" if global_steps else path
         os.makedirs(checkpoint_dir, exist_ok=True)
 
@@ -148,7 +141,7 @@ class DistributedCheckpointer(CheckpointerBase):
             raise ValueError("Model must be provided to save a distributed checkpoint.")
 
         def safe_create_writer(output_dir):
-            if not dist.is_initialized() or dist.get_rank() == 0:
+            if not dist.is_initialized() or dist.get_rank(group=process_group) == 0:
                 tmp_path = Path(output_dir) / ".metadata.tmp"
                 try:
                     tmp_path.unlink()
@@ -156,7 +149,7 @@ class DistributedCheckpointer(CheckpointerBase):
                 except FileNotFoundError:
                     pass
             if dist.is_initialized():
-                dist.barrier()
+                dist.barrier(group=process_group)
             return FileSystemWriter(
                 output_dir,
                 thread_count=16,
@@ -164,40 +157,25 @@ class DistributedCheckpointer(CheckpointerBase):
                 sync_files=False,
             )
 
-        if save_async:
-            model_dir = os.path.join(checkpoint_dir, _MODEL_DIR)
-            cls._async_futures.append(
-                dcp.async_save(
-                    state_dict={"state": ModelState(state["model"])},
-                    storage_writer=safe_create_writer(model_dir),
-                )
-            )
-            if "optimizer" in state:
-                optimizer_dir = os.path.join(checkpoint_dir, _OPTIMIZER_DIR)
-                cls._async_futures.append(
-                    dcp.async_save(
-                        state_dict={"state": OptimizerState(model=state["model"], optimizer=state["optimizer"])},
-                        storage_writer=safe_create_writer(optimizer_dir),
-                    )
-                )
-        else:
-            model_dir = os.path.join(checkpoint_dir, _MODEL_DIR)
-            storage_writer = safe_create_writer(model_dir)
+        model_dir = os.path.join(checkpoint_dir, _MODEL_DIR)
+        dcp.save(
+            state_dict={"state": ModelState(state["model"])},
+            storage_writer=safe_create_writer(model_dir),
+            process_group=process_group,
+        )
+        if "optimizer" in state:
+            optimizer_dir = os.path.join(checkpoint_dir, _OPTIMIZER_DIR)
             dcp.save(
-                state_dict={"state": ModelState(state["model"])},
-                storage_writer=storage_writer,
+                state_dict={"state": OptimizerState(model=state["model"], optimizer=state["optimizer"])},
+                storage_writer=safe_create_writer(optimizer_dir),
+                process_group=process_group,
             )
-            if "optimizer" in state:
-                optimizer_dir = os.path.join(checkpoint_dir, _OPTIMIZER_DIR)
-                dcp.save(
-                    state_dict={"state": OptimizerState(model=state["model"], optimizer=state["optimizer"])},
-                    storage_writer=safe_create_writer(optimizer_dir),
-                )
 
         if "extra_state" in state:
             extra_state_dir = os.path.join(checkpoint_dir, _EXTRA_STATE_DIR)
             os.makedirs(extra_state_dir, exist_ok=True)
-            extra_state_path = os.path.join(extra_state_dir, _EXTRA_STATE_FORMAT.format(dist.get_rank()))
+            rank = dist.get_rank(group=process_group) if dist.is_initialized() else 0
+            extra_state_path = os.path.join(extra_state_dir, _EXTRA_STATE_FORMAT.format(rank))
             torch.save(
                 state["extra_state"],
                 extra_state_path,
@@ -273,7 +251,8 @@ class DistributedCheckpointer(CheckpointerBase):
 
         if "extra_state" in state:
             extra_state_dir = os.path.join(checkpoint_dir, _EXTRA_STATE_DIR)
-            extra_state_path = os.path.join(extra_state_dir, _EXTRA_STATE_FORMAT.format(dist.get_rank()))
+            rank = dist.get_rank(group=process_group) if dist.is_initialized() else 0
+            extra_state_path = os.path.join(extra_state_dir, _EXTRA_STATE_FORMAT.format(rank))
             state["extra_state"] = torch.load(
                 extra_state_path,
                 map_location="cpu",

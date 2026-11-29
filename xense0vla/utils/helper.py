@@ -83,9 +83,18 @@ def print_device_mem_info(prompt: str = "VRAM usage") -> None:
     """
     Logs VRAM info.
     """
-    memory_allocated = torch.cuda.memory_allocated() / (1024**3)
-    max_memory_allocated = torch.cuda.max_memory_allocated() / (1024**3)
-    logger.info_rank0(f"{prompt}: cur {memory_allocated:.2f}GB, max {max_memory_allocated:.2f}GB.")
+    if not torch.cuda.is_available():
+        return
+    if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+        return
+    gib = 1024**3
+    free, total = torch.cuda.mem_get_info()
+    logger.info_rank0(
+        f"{prompt}: allocated={torch.cuda.memory_allocated() / gib:.2f} GiB, "
+        f"peak_allocated={torch.cuda.max_memory_allocated() / gib:.2f} GiB, "
+        f"reserved={torch.cuda.memory_reserved() / gib:.2f} GiB, "
+        f"device_used={(total - free) / gib:.2f} GiB"
+    )
 
 
 def print_cpu_memory_info():
