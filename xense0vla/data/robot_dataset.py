@@ -14,15 +14,19 @@
 
 
 import os
+from operator import index as index_value
 from pathlib import Path
 from typing import NamedTuple
 
+import numpy as np
+import pyarrow as pa
 import torch
 from torch.utils.data import Dataset
 
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset as BaseLeRobotDataset
 from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+from lerobot.datasets.utils import hf_transform_to_torch
 
 from ..utils import logging
 from .feature_transform import FeatureTransform
@@ -37,6 +41,35 @@ logger = logging.get_logger(__name__)
 
 # Cap raw frames held in worker RAM per grouped decode chunk (~225 MiB at 640x480 RGB).
 GROUPED_DECODE_MAX_FRAMES = 256
+_KNOWN_DETERMINISTIC_HF_FORMAT_TYPES = frozenset(
+    {None, "python", "numpy", "torch", "arrow", "pandas", "polars", "jax", "tf"}
+)
+
+
+def _uses_torchcodec(video_backend: str | None) -> bool:
+    backend = get_safe_default_codec() if video_backend is None else video_backend
+    return backend == "torchcodec"
+
+
+def _has_deterministic_hf_format(hf_dataset) -> bool:
+    """Allow reordered preparation only for known deterministic HF formatters."""
+    fmt = getattr(hf_dataset, "format", None)
+    if not isinstance(fmt, dict):
+        return False
+    fmt_type = fmt.get("type")
+    fmt_kwargs = fmt.get("format_kwargs")
+    if fmt_kwargs is None:
+        fmt_kwargs = {}
+    if not isinstance(fmt_kwargs, dict):
+        return False
+    transform = fmt_kwargs.get("transform")
+    if fmt_type == "custom":
+        return transform is hf_transform_to_torch
+    return (
+        (fmt_type is None or isinstance(fmt_type, str))
+        and fmt_type in _KNOWN_DETERMINISTIC_HF_FORMAT_TYPES
+        and transform is None
+    )
 
 
 class _VideoDecodeRequest(NamedTuple):
@@ -49,6 +82,8 @@ class _VideoDecodeRequest(NamedTuple):
 
 def decode_grouped_video_requests(
     requests_by_slot: dict[int, list[_VideoDecodeRequest]],
+    *,
+    failed_errors: dict[int, Exception] | None = None,
 ) -> tuple[dict[int, dict[str, torch.Tensor]], set[int]]:
     """Decode batched video requests grouped by video file for TorchCodec.
 
@@ -61,7 +96,8 @@ def decode_grouped_video_requests(
 
     If a grouped TorchCodec decode fails, each request in that group is retried
     individually so healthy siblings and already-decoded cameras are preserved,
-    and only slots with an actually failing request are marked failed.
+    and only slots with an actually failing request are marked failed. Pass
+    `failed_errors` to capture those individual errors for the current chunk.
     """
     decoded_by_slot: dict[int, dict[str, torch.Tensor]] = {slot_idx: {} for slot_idx in requests_by_slot}
     failed_slots: set[int] = set()
@@ -72,12 +108,14 @@ def decode_grouped_video_requests(
         if slot_idx in failed_slots:
             return
         try:
-            frames = decode_video_frames(req.video_path, req.query_ts, req.tolerance_s, req.video_backend)
-        except Exception:
+            frames = decode_video_frames(req.video_path, req.query_ts, req.tolerance_s, req.video_backend).squeeze(0)
+        except Exception as exc:
             failed_slots.add(slot_idx)
+            if failed_errors is not None:
+                failed_errors.setdefault(slot_idx, exc)
             decoded_by_slot.pop(slot_idx, None)
             return
-        decoded_by_slot[slot_idx][req.vid_key] = frames.squeeze(0)
+        decoded_by_slot[slot_idx][req.vid_key] = frames
 
     default_backend: str | None = None
     torchcodec_groups: dict[tuple[str, float], list[tuple[int, _VideoDecodeRequest]]] = {}
@@ -109,6 +147,10 @@ def decode_grouped_video_requests(
         try:
             frames_list = decode_video_frames_grouped_torchcodec(video_path, timestamp_groups, tolerance_s)
         except Exception:
+            # Leave the exception handler before single decodes so a failed
+            # request cannot retain the grouped decode's traceback as its context.
+            frames_list = None
+        if frames_list is None:
             for slot_idx, req in active_entries:
                 _decode_single(slot_idx, req)
             continue
@@ -128,6 +170,85 @@ def _to_relative_indices(dataset, query_indices):
     if index_map is None:
         return query_indices
     return [index_map[idx] for idx in query_indices]
+
+
+def _is_supported_float_vector_type(dtype: pa.DataType) -> bool:
+    return (
+        pa.types.is_fixed_size_list(dtype) or pa.types.is_list(dtype) or pa.types.is_large_list(dtype)
+    ) and pa.types.is_float32(dtype.value_type)
+
+
+def _make_numeric_arrow_view(source, key: str):
+    fmt = getattr(source, "format", None)
+    fmt_kwargs = fmt.get("format_kwargs") if isinstance(fmt, dict) else None
+    if not isinstance(fmt_kwargs, dict) or fmt_kwargs.get("transform") is not hf_transform_to_torch:
+        return None
+    schema = getattr(getattr(source, "data", None), "schema", None)
+    if schema is None or not hasattr(source, "with_format"):
+        return None
+    field_idx = schema.get_field_index(key)
+    if field_idx >= 0 and _is_supported_float_vector_type(schema.field(field_idx).type):
+        return source.with_format("arrow")
+    return None
+
+
+def _read_float_window(view, key, indices):
+    """Read a dense span of float vectors once, gathering repeated boundary rows."""
+    if view is None or len(indices) == 0:
+        return None
+    try:
+        start = previous = index_value(indices[0])
+        if start < 0:
+            return None
+        is_contiguous = True
+        for raw_idx in indices[1:]:
+            idx = index_value(raw_idx)
+            if idx < previous:
+                return None
+            if idx != previous + 1:
+                is_contiguous = False
+            previous = idx
+    except TypeError:
+        return None
+    last = previous
+    span = last - start + 1
+    if span > len(indices):
+        return None
+
+    try:
+        col = view[start : last + 1][key]
+    except IndexError:
+        return None
+    if isinstance(col, pa.ChunkedArray):
+        if col.num_chunks == 0:
+            return None
+        vectors = col.chunk(0) if col.num_chunks == 1 else col.combine_chunks()
+    else:
+        vectors = col
+    if vectors.null_count or len(vectors) != span or not _is_supported_float_vector_type(vectors.type):
+        return None
+    if pa.types.is_fixed_size_list(vectors.type):
+        width = vectors.type.list_size
+    else:
+        lengths = np.diff(vectors.offsets.to_numpy(zero_copy_only=False))
+        width = int(lengths[0])
+        if not (lengths == width).all():
+            return None
+    if width <= 0:
+        return None
+
+    values = vectors.flatten()
+    if values.null_count or len(values) != span * width:
+        return None
+    array = values.to_numpy(zero_copy_only=False).reshape(span, width)
+    default_dtype = torch.get_default_dtype()
+    if is_contiguous:
+        return torch.tensor(array, dtype=default_dtype)
+    gather_idx = np.fromiter((index_value(idx) - start for idx in indices), dtype=np.intp, count=len(indices))
+    gathered = array[gather_idx]
+    if default_dtype == torch.float32:
+        return torch.from_numpy(gathered)
+    return torch.tensor(gathered, dtype=default_dtype)
 
 
 def _get_task_name(tasks, task_idx):
@@ -160,6 +281,7 @@ class LeRobotDataset(BaseLeRobotDataset):
         self.load_image = load_image
         self.load_task = load_task
         self.load_subtask = load_subtask
+        self._sort_video_reads = _uses_torchcodec(self.video_backend)
         if not load_image:
             self.selected_camera_keys = set()
         else:
@@ -186,12 +308,14 @@ class LeRobotDataset(BaseLeRobotDataset):
             if key in self.meta.video_keys:
                 continue
             relative_indices = _to_relative_indices(self, q_idx)
-            column_view = self._column_views.get(key)
-            if column_view is None and hasattr(self.hf_dataset, "select_columns"):
-                column_view = self.hf_dataset.select_columns([key])
-                self._column_views[key] = column_view
-            source = column_view if column_view is not None else self.hf_dataset
-            result[key] = torch.stack(source[relative_indices][key])
+            if key not in self._column_views:
+                source = self.hf_dataset
+                if hasattr(source, "select_columns"):
+                    source = source.select_columns([key])
+                self._column_views[key] = source, _make_numeric_arrow_view(source, key)
+            source, numeric_view = self._column_views[key]
+            window = _read_float_window(numeric_view, key, relative_indices)
+            result[key] = window if window is not None else torch.stack(source[relative_indices][key])
         return result
 
     def _build_video_requests(
@@ -284,45 +408,77 @@ class LeRobotDataset(BaseLeRobotDataset):
     def _has_video_inputs(self) -> bool:
         return bool(self.load_image and self.selected_camera_keys.intersection(self.meta.video_keys))
 
-    def _grouped_decode_chunk_size(self) -> int:
-        if not self._has_video_inputs():
-            return 1
+    def _has_deterministic_row_format(self) -> bool:
+        return _has_deterministic_hf_format(self.hf_dataset)
+
+    def _frames_per_sample(self) -> int:
+        if not self.load_image:
+            return 0
         delta_indices = self.delta_indices or {}
-        frames_per_sample = sum(
+        return sum(
             len(delta_indices[key]) if key in delta_indices else 1
             for key in self.meta.video_keys
             if key in self.selected_camera_keys
         )
-        return max(1, GROUPED_DECODE_MAX_FRAMES // max(1, frames_per_sample))
+
+    def _grouped_decode_chunk_size(self) -> int:
+        return max(1, GROUPED_DECODE_MAX_FRAMES // max(1, self._frames_per_sample()))
 
     def __getitems__(self, indices):
         """Use the same camera whitelist and history queries for batched access,
         grouping TorchCodec video decodes by video file in bounded chunks.
         """
         index_list = [int(index) for index in indices]
-        if len(index_list) <= 1 or not self._has_video_inputs():
+        if len(index_list) <= 1 or not self._has_video_inputs() or not self._has_deterministic_row_format():
             return [self[index] for index in index_list]
 
+        items = [None] * len(index_list)
+        for slot, item in self._iter_batch_items(index_list, sort_across_chunks=self.image_transforms is None):
+            items[slot] = item
+        return items
+
+    def _iter_batch_items(self, index_list: list[int], *, sort_across_chunks: bool):
+        """Yield finalized rows so downstream transforms run inline at each slot."""
         chunk_size = self._grouped_decode_chunk_size()
-        items = []
-        for start in range(0, len(index_list), chunk_size):
-            chunk = index_list[start : start + chunk_size]
+        slots = range(len(index_list))
+        sort_across_chunks = self._sort_video_reads and sort_across_chunks
+        if sort_across_chunks:
+            slots = sorted(slots, key=index_list.__getitem__)
+        for start in range(0, len(slots), chunk_size):
+            chunk_slots = slots[start : start + chunk_size]
+            if self._sort_video_reads and not sort_across_chunks:
+                read_order = sorted(chunk_slots, key=index_list.__getitem__)
+            else:
+                read_order = chunk_slots
             prepared_items: dict[int, dict] = {}
             requests_by_slot: dict[int, list[_VideoDecodeRequest]] = {}
-            for slot_idx, index in enumerate(chunk):
-                item, video_requests = self._prepare_item_and_video_requests(index)
-                prepared_items[slot_idx] = item
-                if video_requests:
-                    requests_by_slot[slot_idx] = video_requests
-
-            decoded_by_slot, failed_slots = decode_grouped_video_requests(requests_by_slot)
-            for slot_idx, index in enumerate(chunk):
-                if slot_idx in failed_slots:
-                    prepared_items.pop(slot_idx, None)
-                    items.append(self[index])
+            failed_errors: dict[int, Exception] = {}
+            for slot in read_order:
+                try:
+                    item, video_requests = self._prepare_item_and_video_requests(index_list[slot])
+                except Exception as exc:
+                    failed_errors[slot] = exc
                     continue
-                items.append(self._finalize_item(prepared_items.pop(slot_idx), decoded_by_slot.pop(slot_idx, None)))
-        return items
+                prepared_items[slot] = item
+                if video_requests:
+                    requests_by_slot[slot] = video_requests
+                del item, video_requests
+
+            decoded_by_slot, failed_slots = decode_grouped_video_requests(requests_by_slot, failed_errors=failed_errors)
+            try:
+                for slot in sorted(chunk_slots):
+                    if slot in failed_errors:
+                        raise failed_errors.pop(slot)
+                    if slot in failed_slots:
+                        prepared_items.pop(slot, None)
+                        yield slot, self[index_list[slot]]
+                        continue
+                    yield slot, self._finalize_item(prepared_items.pop(slot), decoded_by_slot.pop(slot, None))
+            finally:
+                prepared_items.clear()
+                requests_by_slot.clear()
+                decoded_by_slot.clear()
+                failed_errors.clear()
 
     def __getitem__(self, idx) -> dict:
         item, video_requests = self._prepare_item_and_video_requests(idx)
@@ -348,6 +504,8 @@ class VLADataset(Dataset):
         transform=None,
         image_augment=False,
         return_raw_images=False,
+        *,
+        _internal_shared_feature_transform: bool = False,
     ):
         if do_nomalize and config is None:
             raise ValueError("VLADataset requires a model config; pass model.config via build_vla_dataset.")
@@ -360,6 +518,7 @@ class VLADataset(Dataset):
         self.return_raw_images = return_raw_images
         load_image = not disabled_image_features
 
+        self._stock_feature_transform = feature_transform is None or _internal_shared_feature_transform
         if feature_transform is None:
             robot_config = os.path.join(robot_config_root, f"{data_name}.yaml")
             # Normalization belongs to the run-level data configuration.
@@ -426,6 +585,14 @@ class VLADataset(Dataset):
                 )
         self.return_item = return_item
         self.transform = transform
+        self._sort_video_reads = self.dataset._sort_video_reads
+        self._can_sort_across_chunks = (
+            self._stock_feature_transform
+            and self.processor is None
+            and not image_augment
+            and self.transform is None
+            and self.dataset.image_transforms is None
+        )
 
     def __len__(self):
         return len(self.dataset)
@@ -493,16 +660,19 @@ class VLADataset(Dataset):
 
     def __getitems__(self, indices: list[int]):
         index_list = [int(index) for index in indices]
-        if len(index_list) <= 1 or not self.dataset._has_video_inputs():
+        if (
+            len(index_list) <= 1
+            or not self.dataset._has_video_inputs()
+            or not self.dataset._has_deterministic_row_format()
+        ):
             return [self[index] for index in index_list]
-        chunk_size = self.dataset._grouped_decode_chunk_size()
-        items = []
-        for start in range(0, len(index_list), chunk_size):
-            raw_items = self.dataset.__getitems__(index_list[start : start + chunk_size])
-            for i in range(len(raw_items)):
-                items.append(self.transform_raw_item(raw_items[i]))
-                raw_items[i] = None
-            del raw_items
+
+        items = [None] * len(index_list)
+        for slot, raw_item in self.dataset._iter_batch_items(
+            index_list, sort_across_chunks=self._sort_video_reads and self._can_sort_across_chunks
+        ):
+            items[slot] = self.transform_raw_item(raw_item)
+            del raw_item
         return items
 
     def __getitem__(self, idx):

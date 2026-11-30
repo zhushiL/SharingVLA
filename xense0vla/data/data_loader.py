@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import gc
 import random
 from typing import TYPE_CHECKING
 
@@ -30,7 +31,9 @@ if TYPE_CHECKING:
 
 
 def _seed_dataloader_worker(worker_id: int) -> None:
-    """Seed Python and NumPy RNGs uniquely per worker and rank."""
+    """Seed Python and NumPy RNGs uniquely per worker and enable cyclic GC."""
+    if not gc.isenabled():
+        gc.enable()
     worker_seed = torch.initial_seed() % (2**32)
     np.random.seed(worker_seed)
     random.seed(worker_seed)

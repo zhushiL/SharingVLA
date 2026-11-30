@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Sequence
 
 import av
+import numpy as np
 import pyarrow as pa
 import torch
 import torchvision
@@ -77,6 +78,19 @@ def _effective_tolerance_s(query_ts: torch.Tensor, tolerance_s: float) -> torch.
         torch.nextafter(query_f32, torch.full_like(query_f32, float("inf"))) - query_f32
     ).to(torch.float64)
     return float(tolerance_s) + ulp_f32
+
+
+def _check_single_pts(timestamp: float, pts: float, tolerance_s: float, video_path: Path | str) -> None:
+    # Same float32 rounding allowance as the tensor check for temporal clips.
+    ts = float(timestamp)
+    pts_val = float(pts)
+    rounded = np.float32(ts)
+    ulp = float(np.abs(np.nextafter(rounded, np.float32(np.inf)) - rounded))
+    if not abs(ts - pts_val) < float(tolerance_s) + ulp:
+        raise ValueError(
+            f"Requested timestamp {ts} and decoded PTS {pts_val} are outside "
+            f"the tolerance ({tolerance_s=}, {ulp=}) for {video_path}."
+        )
 
 
 def _timestamps_to_frame_indices(
@@ -302,6 +316,17 @@ def decode_video_frames_grouped_torchcodec(
         parsed_groups.append((frame_indices, query_timestamps))
         all_unique_set.update(frame_indices)
 
+    # Random wrist-camera batches mostly ask for a single frame from a file.
+    # The scalar API avoids building a FrameBatch and stacking its only frame.
+    if len(parsed_groups) == 1 and len(parsed_groups[0][0]) == 1:
+        indices, timestamps = parsed_groups[0]
+        frame = decoder.get_frame_at(indices[0])
+        pts = float(frame.pts_seconds)
+        if log_loaded_timestamps:
+            logging.info(f"Frame loaded at timestamp={pts:.4f}")
+        _check_single_pts(timestamps[0], pts, tolerance_s, video_path)
+        return [frame.data.to(torch.uint8).contiguous().unsqueeze(0)]
+
     # Deduplicate and sort frame indices monotonically so TorchCodec/FFmpeg
     # avoids backwards seeks and shares GOP decoding across samples in the batch.
     all_unique_indices = sorted(all_unique_set)
@@ -311,12 +336,23 @@ def decode_video_frames_grouped_torchcodec(
     index_to_pts: dict[int, float] = {}
     for frame_idx, frame, pts in zip(all_unique_indices, frames_batch.data, frames_batch.pts_seconds, strict=True):
         index_to_frame[frame_idx] = frame
-        index_to_pts[frame_idx] = pts.item()
+        pts_val = float(pts.item()) if hasattr(pts, "item") else float(pts)
+        index_to_pts[frame_idx] = pts_val
         if log_loaded_timestamps:
-            logging.info(f"Frame loaded at timestamp={pts:.4f}")
+            logging.info(f"Frame loaded at timestamp={pts_val:.4f}")
 
     results: list[torch.Tensor] = []
     for frame_indices, query_timestamps in parsed_groups:
+        if len(frame_indices) == 1:
+            idx = frame_indices[0]
+            _check_single_pts(query_timestamps[0], index_to_pts[idx], tolerance_s, video_path)
+            if log_loaded_timestamps:
+                logging.info(f"closest_ts={[index_to_pts[idx]]}")
+            # Each result owns its storage even when siblings share a FrameBatch.
+            frame = index_to_frame[idx].to(dtype=torch.uint8, memory_format=torch.contiguous_format, copy=True)
+            results.append(frame.unsqueeze(0))
+            continue
+
         # Validate each group strictly against its own requested unique frames so
         # grouping across samples can never relax per-sample tolerance checks.
         group_unique_indices = list(dict.fromkeys(frame_indices))

@@ -23,6 +23,20 @@ class PolicyTrainingArguments(TrainingArguments):
             )
         },
     )
+    gc_steps: int = field(
+        default=128,
+        metadata={
+            "help": (
+                "In multi-rank training, disable automatic cyclic GC during the training loop and "
+                "collect Python cycles together after the first optimizer step and every N steps "
+                "thereafter. Set 0 for automatic collection only."
+            )
+        },
+    )
+    compile_gc_steps: Optional[int] = field(
+        default=None,
+        metadata={"help": "Deprecated alias for train.gc_steps with CLI-over-YAML precedence."},
+    )
     empty_cache_steps: int = field(
         default=0,
         metadata={

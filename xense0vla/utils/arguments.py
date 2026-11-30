@@ -37,6 +37,8 @@ T = TypeVar("T")
 
 logger = logging.get_logger(__name__)
 
+_DEPRECATED_FIELD_ALIASES: Dict[str, str] = {"train.compile_gc_steps": "train.gc_steps"}
+
 
 @dataclass
 class ModelArguments:
@@ -615,6 +617,7 @@ def parse_args(rootclass: T) -> T:
     base_to_subclass = {}
     dict_fields = set()
     list_fields = set()
+    valid_fields = set()
     for subclass in fields(rootclass):
         base = subclass.name
         base_to_subclass[base] = subclass.default_factory
@@ -627,6 +630,8 @@ def parse_args(rootclass: T) -> T:
             if not attr.init:
                 continue
 
+            field_name = f"{base}.{attr.name}"
+            valid_fields.add(field_name)
             attr_type = type_hints[attr.name]
             origin_type = getattr(attr_type, "__origin__", attr_type)
             if isinstance(attr_type, str):
@@ -689,7 +694,7 @@ def parse_args(rootclass: T) -> T:
                 else:
                     parser_kwargs["required"] = True
 
-            parser.add_argument(f"--{base}.{attr.name}", **parser_kwargs)
+            parser.add_argument(f"--{field_name}", **parser_kwargs)
 
     cmd_args = sys.argv[1:]
     input_data = {}
@@ -703,22 +708,47 @@ def parse_args(rootclass: T) -> T:
         with open(os.path.abspath(input_path), encoding="utf-8") as f:
             input_data: Dict[str, Dict[str, Any]] = json.load(f) or {}
 
-    # Track explicit CLI option names (including valueless boolean flags at the end)
-    # so YAML values never override CLI flags.
-    cli_flags = {token.split("=", 1)[0] for token in cmd_args if token.startswith("--")}
+    active_aliases = {old: new for old, new in _DEPRECATED_FIELD_ALIASES.items() if new in valid_fields}
+    canonical_fields = set(active_aliases.values())
+    cli_sources = defaultdict(set)
+    for i, token in enumerate(cmd_args):
+        if not token.startswith("--"):
+            continue
+        raw_flag, sep, rest = token.partition("=")
+        raw_field = raw_flag[2:]
+        canonical = active_aliases.get(raw_field, raw_field)
+        if canonical in canonical_fields:
+            cli_sources[canonical].add(raw_field)
+        if raw_field in active_aliases:
+            logger.warning_rank0(f"--{raw_field} is deprecated; use --{canonical} instead.")
+            cmd_args[i] = f"--{canonical}{sep}{rest}"
+    for canonical, sources in cli_sources.items():
+        if len(sources) > 1:
+            raise ValueError(f"Conflicting CLI arguments for {canonical}: {sorted(sources)}.")
 
+    # Track explicit CLI option names after normalization so CLI overrides either YAML spelling.
+    cli_flags = {token.split("=", 1)[0] for token in cmd_args if token.startswith("--")}
+    yaml_sources = defaultdict(set)
     for base, arg_dict in input_data.items():
         if not isinstance(arg_dict, dict):
             continue
         for arg_name, arg_value in arg_dict.items():
-            flag = f"--{base}.{arg_name}"
+            # Saved configs include null defaults for optional fields, including the legacy alias.
+            if arg_value is None:
+                continue
+            raw_field = f"{base}.{arg_name}"
+            canonical = active_aliases.get(raw_field, raw_field)
+            if canonical in canonical_fields:
+                sources = yaml_sources[canonical]
+                sources.add(raw_field)
+                if len(sources) > 1:
+                    raise ValueError(f"Conflicting config keys for {canonical}: {sorted(sources)}.")
+            if raw_field in active_aliases:
+                logger.warning_rank0(f"{raw_field} is deprecated; use {canonical} instead.")
+            flag = f"--{canonical}"
             if flag not in cli_flags:  # lower priority
-                # Skip explicit YAML nulls so Optional[...] defaults remain None.
-                if arg_value is None:
-                    continue
-
                 cmd_args.append(flag)
-                if f"{base}.{arg_name}" in list_fields and isinstance(arg_value, list):
+                if canonical in list_fields and isinstance(arg_value, list):
                     # For list fields, extend the arguments with individual elements
                     cmd_args.extend([str(item) for item in arg_value])
                 else:

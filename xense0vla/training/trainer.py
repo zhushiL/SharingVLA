@@ -1,7 +1,8 @@
+import gc
 import json
 import os
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from typing import Any, Dict, List
 
@@ -32,6 +33,78 @@ from xense0vla.utils.async_tb_writer import AsyncTBWriter
 
 
 logger = helper.create_logger(__name__)
+
+
+def _validate_gc_args(train_args) -> int:
+    if train_args.gc_steps < 0:
+        raise ValueError("train.gc_steps must be non-negative.")
+    legacy_steps = getattr(train_args, "compile_gc_steps", None)
+    if legacy_steps is not None:
+        if legacy_steps < 0:
+            raise ValueError("train.compile_gc_steps must be non-negative.")
+        logger.warning_rank0("train.compile_gc_steps is deprecated; use train.gc_steps instead.")
+        return int(legacy_steps)
+    return int(train_args.gc_steps)
+
+
+def _resolve_gc_interval(train_args, world_size: int) -> int:
+    effective_steps = _validate_gc_args(train_args)
+    return effective_steps if world_size > 1 else 0
+
+
+@contextmanager
+def _synchronized_gc_scope(active: bool):
+    """Disable automatic GC for synchronized epochs and restore the entry state."""
+    if not active:
+        yield
+        return
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+
+def _create_dataloader_iterator(dataloader, *, sync_gc_active: bool):
+    """Let workers fork with automatic GC enabled, then disable it in the parent."""
+    if not sync_gc_active:
+        return iter(dataloader)
+    gc.enable()
+    try:
+        return iter(dataloader)
+    finally:
+        gc.disable()
+
+
+def _run_synchronized_gc(device: torch.device) -> str:
+    gc_start = time.perf_counter()
+    gc.collect()
+    local_gc_time = time.perf_counter() - gc_start
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
+    if world_size <= 1:
+        return f", PythonGC {local_gc_time:.3f}s"
+
+    local_gc = torch.tensor([local_gc_time], dtype=torch.float32, device=device)
+    gathered_gc = [torch.empty_like(local_gc) for _ in range(world_size)]
+    dist.all_gather(gathered_gc, local_gc)
+    gc_values = torch.cat(gathered_gc).cpu()
+    slow_rank = int(gc_values.argmax().item())
+    return (
+        f", PythonGC {gc_values.min().item():.3f}/"
+        f"{gc_values.mean().item():.3f}/"
+        f"{gc_values.max().item():.3f}s(r{slow_rank})"
+    )
+
+
+def _run_periodic_cache_flush(gc_interval: int) -> None:
+    if gc_interval == 0:
+        helper.empty_cache()
+    elif torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _micro_batch_size(micro_batch: Dict[str, Any]) -> int:
@@ -86,6 +159,7 @@ def train(recipe):
     args = parse_args(recipe.arguments)
     if args.train.performance_log_steps < 0:
         raise ValueError("train.performance_log_steps must be non-negative.")
+    _validate_gc_args(args.train)
     recipe.validate(args)
     logger.info(f"Process rank: {args.train.global_rank}, world size: {args.train.world_size}")
     logger.info_rank0(json.dumps(asdict(args), indent=2))
@@ -288,6 +362,8 @@ def train(recipe):
         model_assets=model_assets, writer=writer, checkpointer=Checkpointer,
     )
     start_epoch, start_step, global_step = checkpoints.restore(candidates)
+    first_training_step = global_step + 1
+    gc_interval = _resolve_gc_interval(args.train, dist.get_world_size())
     if checkpoints.is_saved_in_output_dir(global_step):
         last_saved_step = global_step
 
@@ -327,326 +403,330 @@ def train(recipe):
         if dist.is_initialized() and fsdp_group is not None
         else 1
     )
-    for epoch in range(start_epoch, args.train.num_train_epochs):
-        if reached_max_steps:
-            break
-        if hasattr(train_dataloader, "set_epoch"):
-            train_dataloader.set_epoch(epoch)
-
-        if not max_steps_driven:
-            data_loader_tqdm = trange(
-                args.train.train_steps,
-                desc=f"Epoch {epoch + 1}/{args.train.num_train_epochs}",
-                total=args.train.train_steps,
-                initial=start_step,
-                disable=args.train.local_rank != 0,
-            )
-        data_iterator = iter(train_dataloader)
-        for epoch_step in range(start_step, args.train.train_steps):
-            iteration_start_time = time.perf_counter()
-            try:
-                micro_batches: List[Dict[str, Any]] = next(data_iterator)
-            except StopIteration:
-                logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.drop_last}")
+    with _synchronized_gc_scope(gc_interval > 0):
+        for epoch in range(start_epoch, args.train.num_train_epochs):
+            if reached_max_steps:
                 break
-            global_step += 1
-            data_wait_time = time.perf_counter() - iteration_start_time
+            if hasattr(train_dataloader, "set_epoch"):
+                train_dataloader.set_epoch(epoch)
 
-            should_log_performance = (
-                args.train.performance_log_steps > 0
-                and global_step % args.train.performance_log_steps == 0
-            )
-            if should_log_performance:
-                torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-            start_time = time.perf_counter()
-            stage_names = [
-                "h2d",
-                "model_forward",
-                "backward",
-                "grad_clip",
-                "optimizer",
-                "metric_reduce",
-            ]
-            stage_events: Dict[
-                str, List[tuple[torch.cuda.Event, torch.cuda.Event]]
-            ] = {}
-            device = torch.device(f"cuda:{torch.cuda.current_device()}")
-            total_loss_t = torch.zeros((), dtype=torch.float32, device=device)
-            total_action_loss_t = torch.zeros((), dtype=torch.float32, device=device)
-            total_language_loss_t = torch.zeros((), dtype=torch.float32, device=device)
-            avg_lang_length_t = torch.zeros((), dtype=torch.float32, device=device)
-            total_metrics_t: Dict[str, torch.Tensor] = {}
-            num_micro_batches = len(micro_batches)
-            mb_weights = _micro_batch_weights(micro_batches)
-            loss_weights = _step_loss_weights(micro_batches, model_config, device, dp_group)
-            for mb_idx, (micro_batch, mb_weight) in enumerate(zip(micro_batches, mb_weights)):
-                is_last_micro_batch = mb_idx == num_micro_batches - 1
-                micro_batch.pop("rep_id", None)
-                _cuda_stage_start(stage_events, "h2d", should_log_performance)
-                micro_batch = {
-                    k: v.cuda(non_blocking=True) if isinstance(v, torch.Tensor) else v
-                    for k, v in micro_batch.items()
-                }
-                _cuda_stage_end(stage_events, "h2d", should_log_performance)
-
-                # Suppress intermediate all-reduce/reduce-scatter during gradient accumulation.
-                if num_micro_batches > 1 and hasattr(model, "set_requires_gradient_sync"):
-                    model.set_requires_gradient_sync(is_last_micro_batch)
-                sync_context = (
-                    model.no_sync()
-                    if (
-                        num_micro_batches > 1
-                        and not is_last_micro_batch
-                        and not hasattr(model, "set_requires_gradient_sync")
-                        and hasattr(model, "no_sync")
-                    )
-                    else nullcontext()
+            if not max_steps_driven:
+                data_loader_tqdm = trange(
+                    args.train.train_steps,
+                    desc=f"Epoch {epoch + 1}/{args.train.num_train_epochs}",
+                    total=args.train.train_steps,
+                    initial=start_step,
+                    disable=args.train.local_rank != 0,
                 )
+            data_iterator = _create_dataloader_iterator(train_dataloader, sync_gc_active=gc_interval > 0)
+            for epoch_step in range(start_step, args.train.train_steps):
+                iteration_start_time = time.perf_counter()
+                try:
+                    micro_batches: List[Dict[str, Any]] = next(data_iterator)
+                except StopIteration:
+                    logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.drop_last}")
+                    break
+                global_step += 1
+                data_wait_time = time.perf_counter() - iteration_start_time
 
-                # FSDP applies module-level mixed precision when sharding is
-                # active; autocast also covers unwrapped MoT paths and the
-                # single-GPU case where FSDP is intentionally disabled.
-                with sync_context:
-                    _cuda_stage_start(
-                        stage_events, "model_forward", should_log_performance
-                    )
-                    with model_fwd_context, torch.autocast("cuda", dtype=torch.bfloat16):
-                        (
-                            _,
-                            action_loss,
-                            language_loss,
-                            loss_dict,
-                            _,
-                        ) = recipe.forward(model, micro_batch)
-                        action_weight, language_weight = loss_weights[mb_idx]
-                        action_loss = action_loss * action_weight
-                        language_loss = language_loss * language_weight
-                        loss = (
-                            model_config.action_loss_weight * action_loss
-                            + model_config.language_loss_weight * language_loss
-                        )
-                        if "lang_masks" in micro_batch:
-                            avg_lang_length_t = avg_lang_length_t + (
-                                micro_batch["lang_masks"].sum(dim=-1).float().mean().detach()
-                                * mb_weight
-                            )
-                    _cuda_stage_end(
-                        stage_events, "model_forward", should_log_performance
-                    )
-
-                    _cuda_stage_start(stage_events, "backward", should_log_performance)
-                    with model_bwd_context:
-                        loss.backward()
-                    _cuda_stage_end(stage_events, "backward", should_log_performance)
-
-                total_loss_t = total_loss_t + loss.detach().float()
-                total_action_loss_t = total_action_loss_t + action_loss.detach().float()
-                total_language_loss_t = total_language_loss_t + language_loss.detach().float()
-                for key, value in loss_dict.items():
-                    if key == "batch_mean_losses":
-                        continue
-                    if torch.is_tensor(value):
-                        if value.ndim != 0 and value.numel() != 1:
-                            continue
-                        scalar_t = value.detach().float().reshape(())
-                    elif isinstance(value, (int, float)):
-                        scalar_t = torch.tensor(float(value), dtype=torch.float32, device=device)
-                    else:
-                        continue
-                    if key in total_metrics_t:
-                        total_metrics_t[key] = total_metrics_t[key] + scalar_t * mb_weight
-                    else:
-                        total_metrics_t[key] = scalar_t * mb_weight
-
-                del micro_batch
-
-            if global_step > args.train.stable_train_steps:
-                max_grad_norm = args.train.decayed_max_grad_norm
-            else:
-                max_grad_norm = args.train.max_grad_norm
-            _cuda_stage_start(stage_events, "grad_clip", should_log_performance)
-            if args.train.data_parallel_mode == "fsdp1":
-                grad_norm = model.clip_grad_norm_(max_grad_norm)
-            else:
-                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm, foreach=True)
-            _cuda_stage_end(stage_events, "grad_clip", should_log_performance)
-
-            # Read the LR actually used for this optimizer step before advancing the scheduler.
-            lr = max(lr_scheduler.get_last_lr())
-            _cuda_stage_start(stage_events, "optimizer", should_log_performance)
-            optimizer.step()
-            lr_scheduler.step()
-            optimizer.zero_grad()
-            _cuda_stage_end(stage_events, "optimizer", should_log_performance)
-
-            if hasattr(grad_norm, "full_tensor"):
-                grad_norm_t = grad_norm.full_tensor().detach().float().reshape(())
-            elif torch.is_tensor(grad_norm):
-                grad_norm_t = grad_norm.detach().float().reshape(())
-            else:
-                grad_norm_t = torch.tensor(float(grad_norm), dtype=torch.float32, device=device)
-
-            metric_keys = sorted(total_metrics_t)
-            _cuda_stage_start(stage_events, "metric_reduce", should_log_performance)
-            packed_metrics = torch.stack(
-                [
-                    total_loss_t,
-                    total_action_loss_t,
-                    total_language_loss_t,
-                    avg_lang_length_t,
-                    grad_norm_t,
-                    *(total_metrics_t[key] for key in metric_keys),
+                should_log_performance = (
+                    args.train.performance_log_steps > 0
+                    and global_step % args.train.performance_log_steps == 0
+                )
+                if should_log_performance:
+                    torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                start_time = time.perf_counter()
+                stage_names = [
+                    "h2d",
+                    "model_forward",
+                    "backward",
+                    "grad_clip",
+                    "optimizer",
+                    "metric_reduce",
                 ]
-            )
-            if dist.is_initialized() and fsdp_group is not None:
-                dist.all_reduce(packed_metrics, op=dist.ReduceOp.SUM, group=fsdp_group)
-                packed_metrics.div_(dp_reduce_denom)
-            reduced_values = packed_metrics.tolist()
-            _cuda_stage_end(stage_events, "metric_reduce", should_log_performance)
-            (
-                total_loss,
-                total_action_loss,
-                total_language_loss,
-                avg_lang_length,
-                grad_norm,
-                *metric_values,
-            ) = reduced_values
-            total_metrics = dict(zip(metric_keys, metric_values))
-
-            if should_log_performance:
-                torch.cuda.synchronize()
-            delta_time = time.perf_counter() - start_time
-            iteration_time = time.perf_counter() - iteration_start_time
-            peak_allocated_gib = torch.cuda.max_memory_allocated() / 1024**3
-            peak_reserved_gib = torch.cuda.max_memory_reserved() / 1024**3
-            data_loader_tqdm.update()
-            metrics_str = "".join(
-                f"{key} {value:.4f}, "
-                for key, value in total_metrics.items()
-                if key != "rtc/delay_mean"
-            )
-            performance_message = None
-            if should_log_performance:
-                local_performance = torch.tensor(
-                    [
-                        data_wait_time,
-                        iteration_time,
-                        *_elapsed_cuda_stages(stage_events, stage_names),
-                    ],
-                    dtype=torch.float32,
-                    device=f"cuda:{torch.cuda.current_device()}",
-                )
-                gathered_performance = [
-                    torch.empty_like(local_performance)
-                    for _ in range(dist.get_world_size())
-                ]
-                dist.all_gather(gathered_performance, local_performance)
-                performance_by_rank = torch.stack(gathered_performance).cpu()
-                performance_labels = ["data_wait", "iteration", *stage_names]
-                summaries = []
-                for index, label in enumerate(performance_labels):
-                    values = performance_by_rank[:, index]
-                    slow_rank = int(values.argmax().item())
-                    summaries.append(
-                        f"{label}={values.min().item():.3f}/"
-                        f"{values.mean().item():.3f}/"
-                        f"{values.max().item():.3f}s(r{slow_rank})"
-                    )
-                performance_message = "Perf min/mean/max: " + ", ".join(summaries)
-            logger.info_rank0(
-                f"Step {epoch_step + 1}/{args.train.train_steps}, "
-                f"Epoch {epoch+1}, "
-                f"Total_Loss {total_loss:.4f}, "
-                f"Action_Loss {total_action_loss:.4f}, "
-                f"Language_Loss {total_language_loss:.4f}, "
-                f"{metrics_str}"
-                f"GradNorm {grad_norm:.4f}, "
-                f"LR {lr:.2e}, "
-                f"PeakAllocated {peak_allocated_gib:.2f}GiB, "
-                f"PeakReserved {peak_reserved_gib:.2f}GiB, "
-                f"StepTime {delta_time:.3f}s, "
-                f"WallTime {iteration_time:.3f}s, "
-                f"DataWait {data_wait_time:.3f}s"
-            )
-            if performance_message is not None:
-                logger.info_rank0(performance_message)
-
-            if args.train.global_rank == 0:
-                writer.add_scalar("training/total_loss", total_loss, global_step)
-                writer.add_scalar("training/action_loss", total_action_loss, global_step)
-                writer.add_scalar(
-                    "training/language_loss",
-                    total_language_loss,
-                    global_step,
-                )
-                for key, value in total_metrics.items():
-                    writer.add_scalar(key, value, global_step)
-                writer.add_scalar("training/grad_norm", grad_norm, global_step)
-                writer.add_scalar("training/lr", lr, global_step)
-                writer.add_scalar("training/avg_lang_length", avg_lang_length, global_step)
-                writer.add_scalar("memory/peak_allocated_gib", peak_allocated_gib, global_step)
-                writer.add_scalar("memory/peak_reserved_gib", peak_reserved_gib, global_step)
-                writer.add_scalar("steptime", delta_time, global_step)
-                writer.add_scalar("walltime", iteration_time, global_step)
-                writer.add_scalar("data_wait", data_wait_time, global_step)
-
-                if args.train.use_wandb:
-                    wandb_metrics = {
-                        "training/total_loss": total_loss,
-                        "training/action_loss": total_action_loss,
-                        "training/language_loss": total_language_loss,
-                        "training/grad_norm": grad_norm,
-                        "training/lr": lr,
-                        "training/avg_lang_length": avg_lang_length,
-                        "memory/peak_allocated_gib": peak_allocated_gib,
-                        "memory/peak_reserved_gib": peak_reserved_gib,
-                        "steptime": delta_time,
-                        "walltime": iteration_time,
-                        "data_wait": data_wait_time,
-                        "epoch": epoch + 1,
-                        **total_metrics,
+                stage_events: Dict[
+                    str, List[tuple[torch.cuda.Event, torch.cuda.Event]]
+                ] = {}
+                device = torch.device(f"cuda:{torch.cuda.current_device()}")
+                total_loss_t = torch.zeros((), dtype=torch.float32, device=device)
+                total_action_loss_t = torch.zeros((), dtype=torch.float32, device=device)
+                total_language_loss_t = torch.zeros((), dtype=torch.float32, device=device)
+                avg_lang_length_t = torch.zeros((), dtype=torch.float32, device=device)
+                total_metrics_t: Dict[str, torch.Tensor] = {}
+                num_micro_batches = len(micro_batches)
+                mb_weights = _micro_batch_weights(micro_batches)
+                loss_weights = _step_loss_weights(micro_batches, model_config, device, dp_group)
+                for mb_idx, (micro_batch, mb_weight) in enumerate(zip(micro_batches, mb_weights)):
+                    is_last_micro_batch = mb_idx == num_micro_batches - 1
+                    micro_batch.pop("rep_id", None)
+                    _cuda_stage_start(stage_events, "h2d", should_log_performance)
+                    micro_batch = {
+                        k: v.cuda(non_blocking=True) if isinstance(v, torch.Tensor) else v
+                        for k, v in micro_batch.items()
                     }
-                    wandb.log(wandb_metrics, step=global_step)
+                    _cuda_stage_end(stage_events, "h2d", should_log_performance)
 
-                if args.train.enable_profiling and global_step <= args.train.profile_end_step:
-                    profiler.step()
-                    if global_step == args.train.profile_end_step:
-                        profiler.stop()
-                        logger.info_rank0(
-                            f"Profiling trace written to {args.train.profile_trace_dir}."
+                    # Suppress intermediate all-reduce/reduce-scatter during gradient accumulation.
+                    if num_micro_batches > 1 and hasattr(model, "set_requires_gradient_sync"):
+                        model.set_requires_gradient_sync(is_last_micro_batch)
+                    sync_context = (
+                        model.no_sync()
+                        if (
+                            num_micro_batches > 1
+                            and not is_last_micro_batch
+                            and not hasattr(model, "set_requires_gradient_sync")
+                            and hasattr(model, "no_sync")
+                        )
+                        else nullcontext()
+                    )
+
+                    # FSDP applies module-level mixed precision when sharding is
+                    # active; autocast also covers unwrapped MoT paths and the
+                    # single-GPU case where FSDP is intentionally disabled.
+                    with sync_context:
+                        _cuda_stage_start(
+                            stage_events, "model_forward", should_log_performance
+                        )
+                        with model_fwd_context, torch.autocast("cuda", dtype=torch.bfloat16):
+                            (
+                                _,
+                                action_loss,
+                                language_loss,
+                                loss_dict,
+                                _,
+                            ) = recipe.forward(model, micro_batch)
+                            action_weight, language_weight = loss_weights[mb_idx]
+                            action_loss = action_loss * action_weight
+                            language_loss = language_loss * language_weight
+                            loss = (
+                                model_config.action_loss_weight * action_loss
+                                + model_config.language_loss_weight * language_loss
+                            )
+                            if "lang_masks" in micro_batch:
+                                avg_lang_length_t = avg_lang_length_t + (
+                                    micro_batch["lang_masks"].sum(dim=-1).float().mean().detach()
+                                    * mb_weight
+                                )
+                        _cuda_stage_end(
+                            stage_events, "model_forward", should_log_performance
                         )
 
-            if args.train.empty_cache_steps > 0 and global_step % args.train.empty_cache_steps == 0:
-                helper.empty_cache()
+                        _cuda_stage_start(stage_events, "backward", should_log_performance)
+                        with model_bwd_context:
+                            loss.backward()
+                        _cuda_stage_end(stage_events, "backward", should_log_performance)
 
-            if args.train.save_steps and global_step % args.train.save_steps == 0:
-                checkpoints.save(global_step)
-                last_saved_step = global_step
+                    total_loss_t = total_loss_t + loss.detach().float()
+                    total_action_loss_t = total_action_loss_t + action_loss.detach().float()
+                    total_language_loss_t = total_language_loss_t + language_loss.detach().float()
+                    for key, value in loss_dict.items():
+                        if key == "batch_mean_losses":
+                            continue
+                        if torch.is_tensor(value):
+                            if value.ndim != 0 and value.numel() != 1:
+                                continue
+                            scalar_t = value.detach().float().reshape(())
+                        elif isinstance(value, (int, float)):
+                            scalar_t = torch.tensor(float(value), dtype=torch.float32, device=device)
+                        else:
+                            continue
+                        if key in total_metrics_t:
+                            total_metrics_t[key] = total_metrics_t[key] + scalar_t * mb_weight
+                        else:
+                            total_metrics_t[key] = scalar_t * mb_weight
 
-            if args.train.max_steps is not None and global_step >= args.train.max_steps:
-                logger.info_rank0(f"Reached max_steps={args.train.max_steps}, stopping training.")
-                reached_max_steps = True
+                    del micro_batch
+
+                if global_step > args.train.stable_train_steps:
+                    max_grad_norm = args.train.decayed_max_grad_norm
+                else:
+                    max_grad_norm = args.train.max_grad_norm
+                _cuda_stage_start(stage_events, "grad_clip", should_log_performance)
+                if args.train.data_parallel_mode == "fsdp1":
+                    grad_norm = model.clip_grad_norm_(max_grad_norm)
+                else:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm, foreach=True)
+                _cuda_stage_end(stage_events, "grad_clip", should_log_performance)
+
+                # Read the LR actually used for this optimizer step before advancing the scheduler.
+                lr = max(lr_scheduler.get_last_lr())
+                _cuda_stage_start(stage_events, "optimizer", should_log_performance)
+                optimizer.step()
+                lr_scheduler.step()
+                optimizer.zero_grad()
+                _cuda_stage_end(stage_events, "optimizer", should_log_performance)
+
+                if hasattr(grad_norm, "full_tensor"):
+                    grad_norm_t = grad_norm.full_tensor().detach().float().reshape(())
+                elif torch.is_tensor(grad_norm):
+                    grad_norm_t = grad_norm.detach().float().reshape(())
+                else:
+                    grad_norm_t = torch.tensor(float(grad_norm), dtype=torch.float32, device=device)
+
+                metric_keys = sorted(total_metrics_t)
+                _cuda_stage_start(stage_events, "metric_reduce", should_log_performance)
+                packed_metrics = torch.stack(
+                    [
+                        total_loss_t,
+                        total_action_loss_t,
+                        total_language_loss_t,
+                        avg_lang_length_t,
+                        grad_norm_t,
+                        *(total_metrics_t[key] for key in metric_keys),
+                    ]
+                )
+                if dist.is_initialized() and fsdp_group is not None:
+                    dist.all_reduce(packed_metrics, op=dist.ReduceOp.SUM, group=fsdp_group)
+                    packed_metrics.div_(dp_reduce_denom)
+                reduced_values = packed_metrics.tolist()
+                _cuda_stage_end(stage_events, "metric_reduce", should_log_performance)
+                (
+                    total_loss,
+                    total_action_loss,
+                    total_language_loss,
+                    avg_lang_length,
+                    grad_norm,
+                    *metric_values,
+                ) = reduced_values
+                total_metrics = dict(zip(metric_keys, metric_values))
+
+                if should_log_performance:
+                    torch.cuda.synchronize()
+                gc_message = ""
+                if gc_interval and (global_step - first_training_step) % gc_interval == 0:
+                    gc_message = _run_synchronized_gc(device)
+                delta_time = time.perf_counter() - start_time
+                iteration_time = time.perf_counter() - iteration_start_time
+                peak_allocated_gib = torch.cuda.max_memory_allocated() / 1024**3
+                peak_reserved_gib = torch.cuda.max_memory_reserved() / 1024**3
+                data_loader_tqdm.update()
+                metrics_str = "".join(
+                    f"{key} {value:.4f}, "
+                    for key, value in total_metrics.items()
+                    if key != "rtc/delay_mean"
+                )
+                performance_message = None
+                if should_log_performance:
+                    local_performance = torch.tensor(
+                        [
+                            data_wait_time,
+                            iteration_time,
+                            *_elapsed_cuda_stages(stage_events, stage_names),
+                        ],
+                        dtype=torch.float32,
+                        device=f"cuda:{torch.cuda.current_device()}",
+                    )
+                    gathered_performance = [
+                        torch.empty_like(local_performance)
+                        for _ in range(dist.get_world_size())
+                    ]
+                    dist.all_gather(gathered_performance, local_performance)
+                    performance_by_rank = torch.stack(gathered_performance).cpu()
+                    performance_labels = ["data_wait", "iteration", *stage_names]
+                    summaries = []
+                    for index, label in enumerate(performance_labels):
+                        values = performance_by_rank[:, index]
+                        slow_rank = int(values.argmax().item())
+                        summaries.append(
+                            f"{label}={values.min().item():.3f}/"
+                            f"{values.mean().item():.3f}/"
+                            f"{values.max().item():.3f}s(r{slow_rank})"
+                        )
+                    performance_message = "Perf min/mean/max: " + ", ".join(summaries)
+                logger.info_rank0(
+                    f"Step {epoch_step + 1}/{args.train.train_steps}, "
+                    f"Epoch {epoch+1}, "
+                    f"Total_Loss {total_loss:.4f}, "
+                    f"Action_Loss {total_action_loss:.4f}, "
+                    f"Language_Loss {total_language_loss:.4f}, "
+                    f"{metrics_str}"
+                    f"GradNorm {grad_norm:.4f}, "
+                    f"LR {lr:.2e}, "
+                    f"PeakAllocated {peak_allocated_gib:.2f}GiB, "
+                    f"PeakReserved {peak_reserved_gib:.2f}GiB, "
+                    f"StepTime {delta_time:.3f}s, "
+                    f"WallTime {iteration_time:.3f}s, "
+                    f"DataWait {data_wait_time:.3f}s{gc_message}"
+                )
+                if performance_message is not None:
+                    logger.info_rank0(performance_message)
+
+                if args.train.global_rank == 0:
+                    writer.add_scalar("training/total_loss", total_loss, global_step)
+                    writer.add_scalar("training/action_loss", total_action_loss, global_step)
+                    writer.add_scalar(
+                        "training/language_loss",
+                        total_language_loss,
+                        global_step,
+                    )
+                    for key, value in total_metrics.items():
+                        writer.add_scalar(key, value, global_step)
+                    writer.add_scalar("training/grad_norm", grad_norm, global_step)
+                    writer.add_scalar("training/lr", lr, global_step)
+                    writer.add_scalar("training/avg_lang_length", avg_lang_length, global_step)
+                    writer.add_scalar("memory/peak_allocated_gib", peak_allocated_gib, global_step)
+                    writer.add_scalar("memory/peak_reserved_gib", peak_reserved_gib, global_step)
+                    writer.add_scalar("steptime", delta_time, global_step)
+                    writer.add_scalar("walltime", iteration_time, global_step)
+                    writer.add_scalar("data_wait", data_wait_time, global_step)
+
+                    if args.train.use_wandb:
+                        wandb_metrics = {
+                            "training/total_loss": total_loss,
+                            "training/action_loss": total_action_loss,
+                            "training/language_loss": total_language_loss,
+                            "training/grad_norm": grad_norm,
+                            "training/lr": lr,
+                            "training/avg_lang_length": avg_lang_length,
+                            "memory/peak_allocated_gib": peak_allocated_gib,
+                            "memory/peak_reserved_gib": peak_reserved_gib,
+                            "steptime": delta_time,
+                            "walltime": iteration_time,
+                            "data_wait": data_wait_time,
+                            "epoch": epoch + 1,
+                            **total_metrics,
+                        }
+                        wandb.log(wandb_metrics, step=global_step)
+
+                    if args.train.enable_profiling and global_step <= args.train.profile_end_step:
+                        profiler.step()
+                        if global_step == args.train.profile_end_step:
+                            profiler.stop()
+                            logger.info_rank0(
+                                f"Profiling trace written to {args.train.profile_trace_dir}."
+                            )
+
+                if args.train.empty_cache_steps > 0 and global_step % args.train.empty_cache_steps == 0:
+                    _run_periodic_cache_flush(gc_interval)
+
+                if args.train.save_steps and global_step % args.train.save_steps == 0:
+                    checkpoints.save(global_step)
+                    last_saved_step = global_step
+
+                if args.train.max_steps is not None and global_step >= args.train.max_steps:
+                    logger.info_rank0(f"Reached max_steps={args.train.max_steps}, stopping training.")
+                    reached_max_steps = True
+                    break
+
+            if not max_steps_driven:
+                data_loader_tqdm.close()
+            if args.train.global_rank == 0:
+                writer.flush()
+            start_step = 0
+            helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+            if reached_max_steps:
+                if last_saved_step != global_step:
+                    checkpoints.save(global_step)
+                    last_saved_step = global_step
                 break
-
-        if not max_steps_driven:
-            data_loader_tqdm.close()
-        if args.train.global_rank == 0:
-            writer.flush()
-        start_step = 0
-        helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
-        if reached_max_steps:
-            if last_saved_step != global_step:
+            if (
+                args.train.save_epochs
+                and (epoch + 1) % args.train.save_epochs == 0
+                and last_saved_step != global_step
+            ):
                 checkpoints.save(global_step)
                 last_saved_step = global_step
-            break
-        if (
-            args.train.save_epochs
-            and (epoch + 1) % args.train.save_epochs == 0
-            and last_saved_step != global_step
-        ):
-            checkpoints.save(global_step)
-            last_saved_step = global_step
 
     if global_step > 0:
         if last_saved_step != global_step:
