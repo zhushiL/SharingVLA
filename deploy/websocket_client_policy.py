@@ -91,9 +91,12 @@ class WebsocketClientPolicy:
             raise RuntimeError(f"Error in inference server:\n{response}")
         return unpackb(response)
 
-    def reset(self, robo_name: str = "own_robot") -> None:
-        response = self.infer(dict(reset=True, robo_name=robo_name))
-        if not isinstance(response, dict) or response.get("action", object()) is not None:
+    def reset(self, robo_name: Optional[str] = None) -> None:
+        resolved = robo_name if robo_name is not None else self._server_metadata.get("robot_name")
+        if not resolved:
+            raise ValueError("A robot name is required for policy reset.")
+        response = self.infer(dict(reset=True, robo_name=resolved))
+        if not isinstance(response, dict) or "action" not in response or response["action"] is not None:
             raise RuntimeError(f"Invalid policy reset response: {response!r}")
 
     def close(self) -> None:

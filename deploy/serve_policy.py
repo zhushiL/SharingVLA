@@ -11,10 +11,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from xense0vla.inference import ActionPolicy, VLAPolicy  # noqa: E402
-from xense0vla.inference.policy import RobotPolicy, set_seed_everywhere  # noqa: E402
-
-
 def str2bool(v):
     if isinstance(v, bool):
         return v
@@ -28,6 +24,14 @@ try:
     from .websocket_policy_server import WebsocketPolicyServer
 except ImportError:
     from deploy.websocket_policy_server import WebsocketPolicyServer
+
+
+def build_server_metadata(model, robot_name: str | None = None) -> dict:
+    selected_robot = robot_name or getattr(getattr(model, "data_config", None), "data_name", None)
+    if not selected_robot or selected_robot == "multi":
+        raise ValueError("robot_name is required when the checkpoint does not select one robot.")
+    return {**model.get_metadata(), "robot_name": selected_robot}
+
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -111,6 +115,9 @@ def main():
     parser.add_argument("--policy", choices=("auto", "action_policy", "vla"), default="auto")
     args = parser.parse_args()
 
+    from xense0vla.inference import ActionPolicy, VLAPolicy
+    from xense0vla.inference.policy import RobotPolicy, set_seed_everywhere
+
     set_seed_everywhere(42)
     policy_class = {"auto": RobotPolicy, "action_policy": ActionPolicy, "vla": VLAPolicy}[args.policy]
     model = policy_class(
@@ -126,7 +133,7 @@ def main():
         model,
         host=args.host,
         port=args.port,
-        metadata=model.get_metadata(),
+        metadata=build_server_metadata(model, args.robot_name),
         api_key=args.api_key,
         max_size=args.max_size_mb * 1024 * 1024 if args.max_size_mb > 0 else None,
     )
