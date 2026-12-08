@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass
 
 from transformers import PretrainedConfig
@@ -30,6 +31,45 @@ class ActionPolicyConfig:
             raise ValueError("Action query heads must divide evenly into KV groups.")
         if not 0 < self.rotary_dim <= self.head_dim or self.rotary_dim % 2 or min(self.rope_theta, self.rms_norm_eps) <= 0:
             raise ValueError("Invalid action rotary embedding or normalization configuration.")
+
+
+def normalize_rtc_training(rtc_training, chunk_size: int) -> dict:
+    rtc = dict(rtc_training or {})
+    unknown_keys = set(rtc) - {"enabled", "max_delay_steps", "delay_sampling", "start_ratio"}
+    if unknown_keys:
+        if unknown_keys & {"delay_weights", "zero_delay_probability"}:
+            raise ValueError("RTC samples all allowed delays uniformly; sampling weights are not supported.")
+        raise ValueError(f"Unknown rtc_training fields: {sorted(unknown_keys)}")
+    if rtc.get("delay_sampling", "uniform") != "uniform":
+        raise ValueError("RTC delay_sampling must be uniform.")
+    enabled = bool(rtc.get("enabled", False))
+    max_delay, start_ratio = 0, 0.0
+    if enabled:
+        max_delay = rtc.get("max_delay_steps", min(8, chunk_size - 1))
+        if isinstance(max_delay, bool) or not isinstance(max_delay, int):
+            raise TypeError("RTC max_delay_steps must be an integer.")
+        if not 1 <= max_delay < chunk_size:
+            raise ValueError("Enabled RTC max_delay_steps must be in [1, chunk_size).")
+        start_ratio = rtc.get("start_ratio", 0.0)
+        if isinstance(start_ratio, bool) or not isinstance(start_ratio, (int, float)):
+            raise TypeError("RTC start_ratio must be a number.")
+        if not 0.0 <= start_ratio < 1.0:
+            raise ValueError("RTC start_ratio must be in [0.0, 1.0).")
+    return {
+        "enabled": enabled,
+        "max_delay_steps": max_delay,
+        "delay_sampling": "uniform",
+        "start_ratio": float(start_ratio),
+    }
+
+
+def normalize_state_dropout(state_dropout) -> float:
+    if isinstance(state_dropout, bool) or not isinstance(state_dropout, (int, float)):
+        raise TypeError("state_dropout must be a number.")
+    value = float(state_dropout)
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError("state_dropout must be in [0.0, 1.0].")
+    return value
 
 
 class VLAConfig(PretrainedConfig):
@@ -69,6 +109,7 @@ class VLAConfig(PretrainedConfig):
         backbone_attention_implementation="sdpa",
         vit_attn_implementation=None,
         rtc_training=None,
+        state_dropout=0.0,
         num_steps=10,
         use_compile=False,
         backbone_config=None,
@@ -140,29 +181,8 @@ class VLAConfig(PretrainedConfig):
         self.backbone_attention_implementation = backbone_attention_implementation
         self.vit_attn_implementation = vit_attn_implementation or backbone_attention_implementation
         self.loss_type, self.num_steps, self.use_compile = loss_type, num_steps, use_compile
-        rtc = dict(rtc_training or {})
-        allowed_rtc_keys = {"enabled", "max_delay_steps", "delay_sampling"}
-        unknown_rtc_keys = set(rtc) - allowed_rtc_keys
-        if unknown_rtc_keys:
-            if any(key in unknown_rtc_keys for key in ("delay_weights", "zero_delay_probability")):
-                raise ValueError("RTC samples all allowed delays uniformly; sampling weights are not supported.")
-            raise ValueError(f"Unknown rtc_training fields: {sorted(unknown_rtc_keys)}")
-        if rtc.get("delay_sampling", "uniform") != "uniform":
-            raise ValueError("RTC delay_sampling must be uniform.")
-        enabled = bool(rtc.get("enabled", False))
-        if enabled:
-            max_delay = rtc.get("max_delay_steps", min(8, chunk_size - 1))
-            if isinstance(max_delay, bool) or not isinstance(max_delay, int):
-                raise TypeError("RTC max_delay_steps must be an integer.")
-            if not 1 <= max_delay < chunk_size:
-                raise ValueError("Enabled RTC max_delay_steps must be in [1, chunk_size).")
-        else:
-            max_delay = 0
-        self.rtc_training = {
-            "enabled": enabled,
-            "max_delay_steps": max_delay,
-            "delay_sampling": "uniform",
-        }
+        self.rtc_training = normalize_rtc_training(rtc_training, chunk_size)
+        self.state_dropout = normalize_state_dropout(state_dropout)
 
     @property
     def rtc_training_enabled(self):
@@ -172,5 +192,9 @@ class VLAConfig(PretrainedConfig):
     def rtc_max_delay_steps(self):
         return self.rtc_training["max_delay_steps"]
 
+    @property
+    def rtc_start_ratio(self) -> float:
+        return self.rtc_training["start_ratio"]
 
-__all__ = ["ActionPolicyConfig", "VLAConfig"]
+
+__all__ = ["ActionPolicyConfig", "VLAConfig", "normalize_rtc_training", "normalize_state_dropout"]

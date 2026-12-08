@@ -24,7 +24,7 @@ data:
   norm_stats_file: assets/norm_stats/multi_pretrain.json
 
   # ---- 动作 / 状态特征 ----
-  # 双臂 TCP 与夹爪共 20 维。动作向量先左臂、后右臂，每臂按 joints 顺序排列。
+  # 动作按 joints 顺序拼接，先放双臂 TCP 的 18 维，再放双臂夹爪的 2 维。
   joints:
     # - arm.position: 14
     - end.position: 18
@@ -67,6 +67,8 @@ train:
   chunk_size: 50
   num_steps: 5
   loss_type: fm
+  # 训练时按样本随机将每腕 7D 状态 token 替换为可学习 mask token 的概率，范围 [0.0, 1.0]。
+  state_dropout: 0.2
 
   # ---- 学习率与优化器 ----
   optimizer: adamw
@@ -99,7 +101,9 @@ train:
   enable_resume: false
   use_wandb: false
 
-  # ---- RTC：由 enabled 控制，示例仅后训练开启；delay 在 [0, max_delay_steps] 均匀采样 ----
+  # RTC 全程开启。开启后在 [0, max_delay_steps] 内均匀采样 delay。
   rtc_training:
-    enabled: false
+    enabled: true
     delay_sampling: uniform
+    max_delay_steps: 6
+    start_ratio: 0.0

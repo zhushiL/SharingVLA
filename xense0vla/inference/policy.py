@@ -141,12 +141,14 @@ class PolicyPreprocessMixin:
         s1 = time.perf_counter()
         single = observation["wrist_images"].ndim == 4
         inputs = {}
-        for key in ("wrist_images", "head_images", "image_grid_thw", "lang_tokens", "lang_masks"):
+        for key in ("wrist_images", "arm_state", "head_images", "image_grid_thw", "lang_tokens", "lang_masks"):
             if key in observation:
                 value = observation[key]
                 if single:
                     value = value.unsqueeze(0)
                 inputs[key] = value.to(device=device, dtype=dtype if value.is_floating_point() else value.dtype)
+        if "arm_state" not in inputs:
+            raise ValueError("Policy inference requires raw 7D per-arm state ('arm_state').")
 
         if sample_actions_fn is None:
             raise ValueError("sample_actions_fn is required.")

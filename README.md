@@ -2,7 +2,7 @@
 
 | 策略 | 输入 | 适用场景 |
 | --- | --- | --- |
-| Action Policy | 左右腕部 RGB、`observation.state`（用于动作坐标还原） | 不需要语言指令的独立控制 |
+| Action Policy | 左右腕部 RGB、`observation.state`（每腕绝对 7D 状态与动作坐标还原） | 不需要语言指令的独立控制 |
 | VLA | 历史与当前头部 RGB、左右腕部 RGB、`observation.state`、任务文本 | 需要语言指令的控制 |
 
 两种策略均输出动作 chunk。VLA 可在训练时监督当前子任务，推理时只生成动作。不使用触觉或未来图像预测。
@@ -66,16 +66,16 @@ python -m deploy.serve_console
 
 | 目标 | 入口 | 配置 | 子任务 loss | RTC |
 | --- | --- | --- | --- | --- |
-| 独立策略预训练 | `tasks/train_action_policy.py` | `configs/policy_action/pretrain.yaml` | 无 | 关 |
-| 独立策略后训练 | `tasks/train_action_policy.py` | `configs/policy_action/post_train.yaml` | 无 | 开 |
-| 完整 VLA 预训练 | `tasks/train_vla.py` | `configs/policy_vla/mid_train.yaml` | **默认开，可关闭** | 关 |
-| 完整 VLA 后训练 | `tasks/train_vla.py` | `configs/policy_vla/post_train.yaml` | 默认关，可开启 | 开 |
+| 独立策略预训练 | `tasks/train_action_policy.py` | `configs/policy_action/pretrain.yaml` | 无 | 后 30% 优化步，最大 delay 6 |
+| 独立策略后训练 | `tasks/train_action_policy.py` | `configs/policy_action/post_train.yaml` | 无 | 全程，最大 delay 4 |
+| 完整 VLA 预训练 | `tasks/train_vla.py` | `configs/policy_vla/mid_train.yaml` | **默认开，可关闭** | 全程，最大 delay 6 |
+| 完整 VLA 后训练 | `tasks/train_vla.py` | `configs/policy_vla/post_train.yaml` | 默认关，可开启 | 全程，最大 delay 6 |
 
 训练配置仅保留上表四份 YAML。RTC、子任务 loss 和冻结设置由各自参数控制；每份 YAML 可独立编辑。单数据集与多数据集共用这四份配置，通过 `data` 字段切换；当前 `pretrain.yaml` 和 `mid_train.yaml` 使用多数据集清单，两份 `post_train.yaml` 使用 `own_robot` 单数据集。设置方式见 [数据指南](docs/data.md#数据清单与采样)。
 
 ## 模型结构
 
-`spatial_encoder` 接收同一时刻左右腕部的两张 224×224 RGB 图像。多视角 Transformer 的最后一层为每腕输出 16×16×1024 的特征。两腕特征按左、右顺序沿通道拼接，经步幅 2、填充 1 的 3×3 卷积下采样至 8×8×2048。随后依次经过 32 组的 `GroupNorm`、`SiLU` 和 1×1 卷积（2048→1024），展平为 64 个 1024 维空间 token。动作网络将这些空间 token 放在 noisy action 前。原始 `state` 仅用于相对/绝对动作坐标转换，不进入神经网络前向。
+`spatial_encoder` 接收同一时刻左右腕部的两张 224×224 RGB 图像。DA3 将最后一对局部层和全局层的输出沿通道拼接，为每腕产出 16×16 个 patch token 和 1 个相机 token，均为 2048 维。双腕共享步幅为 2 的 2×2 卷积和 RMSNorm，每腕独立下采样为 64 个 1024 维 patch token；相机 token 经共享线性投影和 RMSNorm 映射到 1024 维。同时，每腕从 `observation.state` 提取 7D 状态（`minmax` 归一化后的 1 维夹爪开合 + 未归一化的绝对 6D TCP 旋转，`observation.state.end.position` 保持绝对值不做归一化），经共享两层 MLP 与 RMSNorm 投影为 1 个状态 token（训练时按 `train.state_dropout` 随机替换为可学习 mask token）。每腕按 `[state, cam, 64 patches]` 排列，加上对应的 `view_embed` 后按左腕、右腕顺序展平为 132 个观测 token，放在 noisy action 前。原始 `state` 的完整位姿同时用于相对与绝对动作坐标转换。
 
 独立动作网络包含 18 层全注意力。完整 VLA 额外用 Qwen3.5-2B 编码头部图像与 72 个任务槽。默认按 t−90、t−60、t−30、t 输入 4 张 256×256 头图。Qwen 的 6 组 KV 按顺序分别进入动作侧第 3、6、9、12、15、18 层。子任务监督使用单独的 100 个槽。VLA 推理时每个 chunk 只运行一次 `spatial_encoder`、VLM 与空间 token 预填充，各去噪步只对动作 token 做前向并复用缓存的空间 token KV 与 VLM KV。
 

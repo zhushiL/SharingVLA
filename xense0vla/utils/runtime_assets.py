@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import shutil
 from pathlib import Path
@@ -28,6 +29,40 @@ def resolve_training_manifest(directory: str | Path) -> Path:
     if resolved.parent != root:
         raise ValueError(f"Training manifest escapes checkpoint root: {candidate}")
     return resolved
+
+
+def parse_ordered_joints(joints_spec) -> list[tuple[str, int]]:
+    """Return ordered ``(name, width)`` pairs for active configured joints."""
+    ordered: list[tuple[str, int]] = []
+    for entry in joints_spec or ():
+        joint_info = ast.literal_eval(entry) if isinstance(entry, str) else dict(entry)
+        joint, width = next(iter(joint_info.items()))
+        if width == 0:
+            continue
+        if type(width) is not int or width < 0:
+            raise ValueError(f"data.joints width for {joint!r} must be a non-negative integer, got {width!r}.")
+        ordered.append((str(joint), width))
+    return ordered
+
+
+def validate_manifest_joints(
+    manifest_path: str | Path,
+    current_joints,
+    *,
+    context: str,
+) -> None:
+    """Ensure the ordered active ``data.joints`` layout matches a saved checkpoint manifest."""
+    manifest = _load_mapping(Path(manifest_path), kind="Training manifest")
+    data_section = manifest.get("data")
+    if not isinstance(data_section, dict) or "joints" not in data_section:
+        raise ValueError(f"Training manifest {str(manifest_path)!r} is missing data.joints.")
+    saved = parse_ordered_joints(data_section["joints"])
+    current = parse_ordered_joints(current_joints)
+    if saved != current:
+        raise ValueError(
+            f"{context}: ordered data.joints mismatch against {str(manifest_path)!r}: "
+            f"checkpoint has {saved}, current config has {current}."
+        )
 
 
 def _resolve_training_source(path_value: str, output_dir: str | Path) -> Path:

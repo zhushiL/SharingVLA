@@ -9,12 +9,20 @@ from tqdm import tqdm
 from xense0vla.utils import helper
 
 from .dataset_list import get_all_tasks, sample_frame_indices
+from .feature_transform import FeatureSchemaError
 from .robot_dataset import GROUPED_DECODE_MAX_FRAMES, VLADataset, _uses_torchcodec, decode_grouped_video_requests
 
 
 logger = helper.create_logger(__name__)
 
-_DETERMINISTIC_FETCH_ERRORS = (KeyError, TypeError, AssertionError, AttributeError, NotImplementedError)
+_DETERMINISTIC_FETCH_ERRORS = (
+    KeyError,
+    TypeError,
+    AssertionError,
+    AttributeError,
+    NotImplementedError,
+    FeatureSchemaError,
+)
 
 
 def _attach_rep_id(item, data_name: str):

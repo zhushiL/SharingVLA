@@ -20,7 +20,7 @@ data:
   norm_stats_file: assets/norm_stats/own_robot.json
 
   # ---- 动作 / 状态特征 ----
-  # 双臂 TCP 与夹爪共 20 维。动作向量先左臂、后右臂，每臂按 joints 顺序排列。
+  # 动作按 joints 顺序拼接，先放双臂 TCP 的 18 维，再放双臂夹爪的 2 维。
   joints:
     # - arm.position: 14
     - end.position: 18
@@ -63,6 +63,8 @@ train:
   chunk_size: 50
   num_steps: 5
   loss_type: fm
+  # 训练时按样本随机将每腕 7D 状态 token 替换为可学习 mask token 的概率，范围 [0.0, 1.0]。
+  state_dropout: 0.2
 
   # ---- 学习率与优化器 ----
   optimizer: adamw
@@ -99,4 +101,5 @@ train:
   rtc_training:
     enabled: true
     delay_sampling: uniform
-    max_delay_steps: 8
+    max_delay_steps: 6
+    start_ratio: 0.0

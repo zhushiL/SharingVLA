@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional
 
+from xense0vla.models.configuration_vla import normalize_rtc_training, normalize_state_dropout
 from xense0vla.utils.arguments import DataArguments, ModelArguments, TrainingArguments
 
 
@@ -74,7 +75,13 @@ class PolicyTrainingArguments(TrainingArguments):
     rtc_training: Optional[Dict[str, Any]] = field(
         default_factory=dict,
         metadata={
-            "help": ("RTC clean-prefix settings. Enable explicitly; integer delays are sampled uniformly.")
+            "help": "RTC clean-prefix settings, including uniform delay sampling and the start_ratio schedule."
+        },
+    )
+    state_dropout: float = field(
+        default=0.0,
+        metadata={
+            "help": "Probability of replacing per-arm 7D state tokens with the learned mask token during training."
         },
     )
     decayed_max_grad_norm: float = field(
@@ -208,24 +215,5 @@ def validate_training_configuration(args, *, standalone: bool) -> None:
         expected.insert(0, "camera_top")
     if list(args.data.cameras or expected) != expected:
         raise ValueError(f"cameras must preserve this order: {expected}.")
-    rtc = dict(args.train.rtc_training or {})
-    allowed_rtc_keys = {"enabled", "max_delay_steps", "delay_sampling"}
-    unknown_rtc_keys = set(rtc) - allowed_rtc_keys
-    if unknown_rtc_keys:
-        if any(key in unknown_rtc_keys for key in ("delay_weights", "zero_delay_probability")):
-            raise ValueError("RTC samples every integer delay uniformly; sampling weights are unsupported.")
-        raise ValueError(f"Unknown rtc_training fields: {sorted(unknown_rtc_keys)}")
-    if rtc.get("delay_sampling", "uniform") != "uniform":
-        raise ValueError("RTC samples every integer delay uniformly; sampling weights are unsupported.")
-    rtc["enabled"] = bool(rtc.get("enabled", False))
-    rtc["delay_sampling"] = "uniform"
-    if rtc["enabled"]:
-        max_delay = rtc.get("max_delay_steps", min(8, args.train.chunk_size - 1))
-        if isinstance(max_delay, bool) or not isinstance(max_delay, int):
-            raise TypeError("rtc_training.max_delay_steps must be an integer.")
-        if not 1 <= max_delay < args.train.chunk_size:
-            raise ValueError("rtc_training.max_delay_steps must lie in [1, chunk_size).")
-        rtc["max_delay_steps"] = max_delay
-    else:
-        rtc["max_delay_steps"] = 0
-    args.train.rtc_training = rtc
+    args.train.rtc_training = normalize_rtc_training(args.train.rtc_training, args.train.chunk_size)
+    args.train.state_dropout = normalize_state_dropout(getattr(args.train, "state_dropout", 0.0))

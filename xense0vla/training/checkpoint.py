@@ -15,7 +15,7 @@ from torch.distributed.checkpoint import CheckpointException
 from xense0vla.training.runtime import _format_checkpoint_load_failures
 from xense0vla.utils import helper
 from xense0vla.utils.hf_checkpoint import export_hf_checkpoint
-from xense0vla.utils.runtime_assets import TRAINING_CONFIG_NAME
+from xense0vla.utils.runtime_assets import TRAINING_CONFIG_NAME, validate_manifest_joints
 
 
 logger = helper.create_logger(__name__)
@@ -87,7 +87,7 @@ def find_resume_checkpoints(train):
     return candidates
 
 
-def build_for_resume(train, candidates, *, standalone):
+def build_for_resume(train, candidates, *, standalone, current_joints=None):
     """Reconstruct the saved architecture without fetching its original pretrained components."""
     from xense0vla.models import build_foundation_model, build_processor
     from xense0vla.models.configuration_vla import VLAConfig
@@ -97,10 +97,18 @@ def build_for_resume(train, candidates, *, standalone):
     # A completed export travels with its DCP. The run's model_assets also exists
     # if training was interrupted between the DCP write and the deployment export.
     exports = [p / "hf_ckpt" for p in candidates]
-    assets = next((p for p in [*exports, candidates[0].parent.parent / "model_assets"]
+    run_root = candidates[0].parent.parent
+    assets = next((p for p in [*exports, run_root / "model_assets"]
                    if (p / "config.json").is_file()), None)
     if assets is None:
         raise FileNotFoundError(f"No saved model configuration for DCP resume at {candidates[0]}.")
+    if current_joints is not None:
+        manifest = next(
+            (p / TRAINING_CONFIG_NAME for p in [*exports, run_root] if (p / TRAINING_CONFIG_NAME).is_file()),
+            None,
+        )
+        if manifest is not None:
+            validate_manifest_joints(manifest, current_joints, context="DCP resume")
     config = VLAConfig.from_pretrained(assets, local_files_only=True)
     if config.standalone_action_policy != standalone:
         raise ValueError("The DCP architecture does not match the selected training entry.")

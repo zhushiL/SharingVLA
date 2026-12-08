@@ -4,7 +4,7 @@
 
 ## 1. 独立 Action Policy 预训练
 
-独立策略以 `spatial_encoder` 从双腕当前帧提取的空间 token 为条件。预训练时，用 DA3-LARGE 权重初始化其中的 Transformer 主干，并以 `train.spatial_encoder_lr` 微调。编码器中的下采样卷积、通道投影以及动作网络其余参数均从头训练，使用 `train.lr`。
+独立策略以双腕当前帧及状态产生的 132 个观测 token 为条件。DA3 将最后一对局部层和全局层输出拼接为 2048 维。每腕独立使用共享的 2×2 卷积和 RMSNorm 得到 64 个 patch token，相机 token 使用共享的线性投影和 RMSNorm；每腕 7D 状态（`minmax` 归一化夹爪开合 + 未归一化的绝对 6D 旋转，`observation.state.end.position` 不做归一化）经共享两层 MLP 和 RMSNorm 投影为 1 个状态 token（训练时按 `train.state_dropout` 随机替换为可学习 mask token）。每腕按 `[state, cam, 64 patches]` 排列，加上对应的 `view_embed` 后按左腕、右腕顺序送入动作网络。DA3 Transformer 主干用 DA3-LARGE 权重初始化并以 `train.spatial_encoder_lr` 微调。卷积、相机投影、状态投影、视角嵌入及其余动作网络参数从头训练，使用 `train.lr`。
 
 ```bash
 bash train.sh tasks/train_action_policy.py configs/policy_action/pretrain.yaml
@@ -22,7 +22,7 @@ bash train.sh tasks/train_action_policy.py configs/policy_action/pretrain.yaml
 
 ## 2. 独立 Action Policy 后训练
 
-加载预训练导出的完整动作策略，使用一个学习率更新所有参数，默认开启 RTC。
+加载预训练导出的完整动作策略，使用一个学习率更新所有参数，默认全程开启 RTC。
 
 ```bash
 bash train.sh tasks/train_action_policy.py configs/policy_action/post_train.yaml \
@@ -53,7 +53,7 @@ bash train.sh tasks/train_vla.py configs/policy_vla/mid_train.yaml \
 
 ## 4. 完整 VLA 后训练
 
-从 mid_train 导出的整个模型初始化，默认开启 RTC、关闭子任务语言 loss：
+从 mid_train 导出的整个模型初始化，默认全程开启 RTC，关闭子任务语言 loss。
 
 ```bash
 bash train.sh tasks/train_vla.py configs/policy_vla/post_train.yaml \
@@ -85,16 +85,21 @@ CUDA_VISIBLE_DEVICES=0,1 bash train.sh tasks/train_vla.py configs/policy_vla/mid
 
 ## RTC 设置
 
-后训练示例使用以下设置：
+独立策略预训练示例使用以下设置。
 
 ```yaml
 rtc_training:
   enabled: true
-  max_delay_steps: 8
+  max_delay_steps: 6
   delay_sampling: uniform
+  start_ratio: 0.7
 ```
 
-训练时对每个样本从整数区间 `[0,8]` 等概率采样 delay，以前缀动作作为条件，仅计算剩余动作的 loss。不设置采样权重。`max_delay_steps` 必须小于 `chunk_size`。部署侧需要自行提供已承诺执行的动作前缀，见 [部署指南](deployment.md#rtc-与-delay-测试)。
+`pretrain.yaml` 在前 70% 的优化步关闭 RTC、后 30% 开启（`max_delay_steps: 6`）；`policy_action/post_train.yaml`（`max_delay_steps: 4`）、`mid_train.yaml`（`max_delay_steps: 6`）和 `policy_vla/post_train.yaml`（`max_delay_steps: 6`）均将 `start_ratio` 设为 `0.0`，全程开启。`max_delay_steps` 必须小于 `chunk_size`。
+
+总步数按 `train.max_steps` 截断后计算 `rtc_start_step = int(total_train_steps * start_ratio)`。当 `enabled: true` 且从 1 开始计数的全局步数大于该阈值时，训练为每个样本在允许范围内均匀采样整数 delay，将前缀动作作为条件，仅计算剩余动作的 loss。例如，50,000 步训练在第 35,001 步开启 RTC。断点恢复沿用已保存的全局步数。预定开启 RTC 的阶段在阈值之前记录 `rtc/delay_mean = 0.0`。
+
+导出的 checkpoint 保留训练日程。阈值及之前保存的 checkpoint 在本阶段尚未执行 RTC 训练，部署握手仍按 `enabled` 宣告前缀能力。`mid_train` 初始化时可能已继承独立策略的 RTC 训练。部署时，客户端提供已承诺执行的动作前缀。见 [部署指南](deployment.md#rtc-与-delay-测试)。
 
 ## 保存与恢复
 

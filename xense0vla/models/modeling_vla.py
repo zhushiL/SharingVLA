@@ -40,6 +40,7 @@ class FlowMatching(nn.Module):
     def encode_observations(
         self,
         wrist_images,
+        arm_state,
         head_images=None,
         image_grid_thw=None,
         lang_tokens=None,
@@ -47,7 +48,11 @@ class FlowMatching(nn.Module):
         subtask_tokens=None,
         subtask_masks=None,
     ):
-        spatial_tokens = self.action_policy.encode_spatial_tokens(wrist_images)
+        spatial_tokens = self.action_policy.encode_spatial_tokens(
+            wrist_images,
+            arm_state,
+            apply_state_dropout=self.training,
+        )
         zero = spatial_tokens.new_zeros((), dtype=torch.float32)
         if self.backbone is None:
             return spatial_tokens, None, None, None, zero
@@ -115,6 +120,7 @@ class FlowMatching(nn.Module):
         self,
         wrist_images,
         actions,
+        arm_state,
         head_images=None,
         lang_tokens=None,
         lang_masks=None,
@@ -140,6 +146,10 @@ class FlowMatching(nn.Module):
             raise ValueError("action_valid_mask must have shape [batch, horizon].")
         if clean_prefix is None:
             clean_prefix = sample_clean_prefix(action_valid_mask, self.config.rtc_max_delay_steps)
+        else:
+            if clean_prefix.shape != actions.shape[:2]:
+                raise ValueError("clean_prefix must have shape [batch, horizon].")
+            clean_prefix = clean_prefix.to(device=actions.device, dtype=torch.bool)
         action_time = torch.where(clean_prefix, 0.0, time.float()[:, None])
         noisy = (
             action_time[..., None] * noise.float() + (1.0 - action_time[..., None]) * actions.float()
@@ -151,6 +161,7 @@ class FlowMatching(nn.Module):
             subtask_tokens = subtask_masks = None
         spatial_tokens, cache, prefix_mask, position_start, language_loss = self.encode_observations(
             wrist_images,
+            arm_state,
             head_images,
             image_grid_thw,
             lang_tokens,
@@ -176,8 +187,8 @@ class FlowMatching(nn.Module):
     def sample_actions(
         self,
         wrist_images,
+        arm_state,
         head_images=None,
-        state=None,
         lang_tokens=None,
         lang_masks=None,
         noise=None,
@@ -212,9 +223,10 @@ class FlowMatching(nn.Module):
                 raise ValueError("Requested delay exceeds the trained RTC range.")
             action_prefix_fp32 = action_prefix.to(device=device, dtype=torch.float32)
             clean_prefix = torch.arange(self.config.chunk_size, device=device)[None] < prefix_lengths[:, None]
-        # Spatial encoder, VLM, and spatial-token KV caches each run once.
+        # Spatial encoder, VLM, and observation-token KV caches each run once.
         spatial_tokens, cache, prefix_mask, position_start, _ = self.encode_observations(
             wrist_images,
+            arm_state,
             head_images,
             image_grid_thw,
             lang_tokens,
@@ -294,6 +306,7 @@ class VLAModel(PreTrainedModel):
         self,
         wrist_images,
         actions,
+        arm_state,
         head_images=None,
         lang_tokens=None,
         lang_masks=None,
@@ -310,6 +323,7 @@ class VLAModel(PreTrainedModel):
         losses, language_loss, metrics, postfix = self.model(
             wrist_images,
             actions,
+            arm_state,
             head_images,
             lang_tokens,
             lang_masks,

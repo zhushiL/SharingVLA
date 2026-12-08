@@ -4,6 +4,7 @@ from inspect import signature
 
 from xense0vla.models import build_foundation_model
 from xense0vla.models.configuration_vla import VLAConfig
+from xense0vla.utils.runtime_assets import resolve_training_manifest, validate_manifest_joints
 
 
 def build_policy_model(args, *, standalone_action_policy):
@@ -15,11 +16,17 @@ def build_policy_model(args, *, standalone_action_policy):
     values["standalone_action_policy"] = standalone_action_policy
 
     if model_path or action_path:
-        source = VLAConfig.from_pretrained(model_path or action_path)
+        source_path = model_path or action_path
+        source = VLAConfig.from_pretrained(source_path)
         if source.standalone_action_policy != bool(action_path):
             raise ValueError("model_path requires a complete VLA. action_policy_path requires a standalone policy.")
         if args.train.max_action_dim != source.max_action_dim:
             raise ValueError("max_action_dim must match the checkpoint action projections.")
+        validate_manifest_joints(
+            resolve_training_manifest(source_path),
+            args.data.joints,
+            context="Cross-stage initialization",
+        )
         # The export owns the neural architecture and its input preprocessing.
         # Losses, freezing, sampling and RTC are selected by the new training stage.
         values.update(

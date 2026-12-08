@@ -34,6 +34,12 @@ from xense0vla.utils.async_tb_writer import AsyncTBWriter
 
 logger = helper.create_logger(__name__)
 
+# Batch fields produced by FeatureTransform for eval/unapply or metadata that
+# VLAModel.forward never reads; skip them before H2D transfers during training.
+_NON_MODEL_BATCH_KEYS = frozenset(
+    {"rep_id", "state", "state_joint_mask", "action_joint_mask", "action_is_pad"}
+)
+
 
 def _validate_gc_args(train_args) -> int:
     if train_args.gc_steps < 0:
@@ -128,20 +134,30 @@ def _micro_batch_weights(micro_batches: List[Dict[str, Any]]) -> List[float]:
     return [size / total for size in sizes]
 
 
-def _step_loss_weights(micro_batches, config, device, dp_group):
+def _is_rtc_active(config, global_step: int, rtc_start_step: int) -> bool:
+    return config.rtc_training_enabled and global_step > rtc_start_step
+
+
+def _step_loss_weights(micro_batches, config, device, dp_group, *, rtc_active: bool):
     """Weight each local loss mean by its share of the step's supervised elements."""
     dp_size = dist.get_world_size(dp_group) if dist.is_initialized() else 1
-    if dp_size == 1 and len(micro_batches) == 1:
-        return [(1.0, 1.0)]
+    single_micro_batch = dp_size == 1 and len(micro_batches) == 1
 
     counts = []
     for batch in micro_batches:
-        mask = action_joint_mask(batch["actions"], batch.get("joint_mask"), config.action_dim)
-        if config.rtc_training_enabled:
+        actions = batch["actions"]
+        if rtc_active or not single_micro_batch:
+            mask = action_joint_mask(actions, batch.get("joint_mask"), config.action_dim)
+        if rtc_active:
             # Sample once so the forward pass trains on exactly the targets counted here.
             prefix = sample_clean_prefix(mask.any(dim=-1), config.rtc_max_delay_steps)
             batch["clean_prefix"] = prefix
             mask = mask & ~prefix[..., None]
+        elif config.rtc_training_enabled:
+            # An explicit empty prefix keeps FlowMatching from sampling before RTC starts.
+            batch["clean_prefix"] = actions.new_zeros(actions.shape[:2], dtype=torch.bool)
+        if single_micro_batch:
+            return [(1.0, 1.0)]
         action_count = mask.sum()
         label_count = batch["subtask_masks"].bool().sum() if config.use_subtask_loss else action_count.new_zeros(())
         counts.append(torch.stack((action_count, label_count)))
@@ -196,7 +212,12 @@ def train(recipe):
     logger.info_rank0("Prepare model")
     candidates = find_resume_checkpoints(args.train)
     if candidates:
-        model, processor = build_for_resume(args.train, candidates, standalone=recipe.name == "action_policy")
+        model, processor = build_for_resume(
+            args.train,
+            candidates,
+            standalone=recipe.name == "action_policy",
+            current_joints=args.data.joints,
+        )
     else:
         model = recipe.build_model(args)
         processor = recipe.build_processor(args)
@@ -317,6 +338,11 @@ def train(recipe):
     total_train_steps = args.train.train_steps * args.train.num_train_epochs
     if args.train.max_steps is not None:
         total_train_steps = min(total_train_steps, args.train.max_steps)
+    rtc_start_step = int(total_train_steps * model_config.rtc_start_ratio)
+    if model_config.rtc_training_enabled:
+        logger.info_rank0(
+            f"RTC active on optimizer steps {rtc_start_step + 1} through {total_train_steps}."
+        )
     lr_scheduler = build_lr_scheduler(
         optimizer,
         train_steps=total_train_steps,
@@ -456,14 +482,17 @@ def train(recipe):
                 total_metrics_t: Dict[str, torch.Tensor] = {}
                 num_micro_batches = len(micro_batches)
                 mb_weights = _micro_batch_weights(micro_batches)
-                loss_weights = _step_loss_weights(micro_batches, model_config, device, dp_group)
+                loss_weights = _step_loss_weights(
+                    micro_batches, model_config, device, dp_group,
+                    rtc_active=_is_rtc_active(model_config, global_step, rtc_start_step),
+                )
                 for mb_idx, (micro_batch, mb_weight) in enumerate(zip(micro_batches, mb_weights)):
                     is_last_micro_batch = mb_idx == num_micro_batches - 1
-                    micro_batch.pop("rep_id", None)
                     _cuda_stage_start(stage_events, "h2d", should_log_performance)
                     micro_batch = {
                         k: v.cuda(non_blocking=True) if isinstance(v, torch.Tensor) else v
                         for k, v in micro_batch.items()
+                        if k not in _NON_MODEL_BATCH_KEYS
                     }
                     _cuda_stage_end(stage_events, "h2d", should_log_performance)
 

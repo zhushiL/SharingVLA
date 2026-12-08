@@ -10,6 +10,7 @@ import yaml
 from pydantic import BaseModel
 
 from ..utils import logging as logging_utils
+from ..utils.runtime_assets import parse_ordered_joints
 from .ee_pose_transform import (
     _is_pose_relative_type,
     absolute_pose,
@@ -30,28 +31,21 @@ from .transforms import (
 logger = logging_utils.get_logger(__name__)
 
 
+class FeatureSchemaError(ValueError):
+    """Deterministic robot-mapping or feature-dimension mismatch that must fail fast."""
+
+
 class FeatureInfo(BaseModel):
     joints: List[str] | None = None
     images: List[str] | None = None
     joints_max_dim: dict | None = None
 
     def update_info(self, data_config):
-        joints_info = data_config.joints
         cameras = [camera for camera in (data_config.cameras or []) if "tactile" not in camera]
         self.images = ["observation.images." + image for image in cameras]
-
-        joints = []
-        joints_max_dim = {}
-        for s in joints_info:
-            joint_info = ast.literal_eval(s) if isinstance(s, str) else dict(s)
-            joint = next(iter(joint_info.keys()))
-            if joint_info[joint] == 0:
-                continue
-
-            joints.append(joint)
-            joints_max_dim.update(joint_info)
-        self.joints = joints
-        self.joints_max_dim = joints_max_dim
+        ordered = parse_ordered_joints(data_config.joints)
+        self.joints = [joint for joint, _ in ordered]
+        self.joints_max_dim = dict(ordered)
 
 
 class FeatureTransform:
@@ -71,9 +65,9 @@ class FeatureTransform:
     ):
 
         assert os.path.exists(robot_config_path), f"{robot_config_path} does not exist."
+        self.robot_config_path = str(robot_config_path)
         with open(robot_config_path, "r") as f:
             robot_config = yaml.safe_load(f)
-        f.close()
 
         if do_nomalize and not norm_stats_path:
             raise ValueError(
@@ -124,12 +118,10 @@ class FeatureTransform:
             joints = self.feature_config.joints
             if not joints or len(set(joints)) != len(joints):
                 raise ValueError("data.joints must contain a non-empty list of unique features.")
-            self.action_widths_per_arm = []
             for name in joints:
                 width = self.feature_config.joints_max_dim[name]
-                if not isinstance(width, int) or width <= 0 or width % 2:
-                    raise ValueError(f"data.joints width for {name!r} must be positive and even for two arms.")
-                self.action_widths_per_arm.append(width // 2)
+                if type(width) is not int or width <= 0:
+                    raise ValueError(f"data.joints width for {name!r} must be a positive integer.")
             self.check_robot_config(robot_config)
 
         self.model_config = model_config
@@ -163,6 +155,8 @@ class FeatureTransform:
         self.states = target_features["states"]
         self.actions = target_features["actions"]
         self.images = target_features["images"]
+        if not self.return_item_befor_padding:
+            self._validate_static_layout()
         if not self.disabled_image_features:
             missing = set(self.model_images) - set(self.images)
             if missing:
@@ -173,6 +167,36 @@ class FeatureTransform:
             [self.head_model_image] if self.head_model_image is not None else []
         )
         self.normalizer = self.get_normalizer(norm_stats_path, do_nomalize, data_config)
+
+    def _validate_static_layout(self) -> None:
+        """Fail fast on robot YAML mappings incompatible with configured joints or 7D arm_state."""
+        for action_key in self.actions:
+            name = action_key.removeprefix("action.")
+            if name in self.feature_config.joints_max_dim and action_key in self._mapped_feature_widths:
+                mapped_width = self._mapped_feature_widths[action_key]
+                reserved = self.feature_config.joints_max_dim[name]
+                if mapped_width > reserved:
+                    raise FeatureSchemaError(
+                        f"Robot config {self.robot_config_path!r} maps {action_key!r} to width "
+                        f"{mapped_width}, above reserved joints width {reserved}."
+                    )
+        if "end.position" in self.feature_config.joints:
+            required = {
+                "observation.state.end.position": 18,
+                "observation.state.effector.position": 2,
+            }
+            for state_key, expected_width in required.items():
+                if state_key not in self.states:
+                    raise FeatureSchemaError(
+                        f"Robot config {self.robot_config_path!r} is missing required state {state_key!r} "
+                        "for 7D per-arm state."
+                    )
+                mapped_width = self._mapped_feature_widths.get(state_key)
+                if mapped_width is not None and mapped_width != expected_width:
+                    raise FeatureSchemaError(
+                        f"Robot config {self.robot_config_path!r} maps {state_key!r} to width "
+                        f"{mapped_width}, expected {expected_width} for 7D per-arm state."
+                    )
 
     def get_origin_image_features(self, target_images):
         """Resolve native image keys needed by the cameras sent to the model."""
@@ -217,6 +241,9 @@ class FeatureTransform:
             norm_type[feature] = action_state_norm_type[base_name]
 
         for feature in self.states:
+            if feature == "observation.state.end.position":
+                norm_type[feature] = "identity"
+                continue
             base_name = feature.split("observation.state.")[-1]
             assert base_name in action_state_norm_type, f"{feature} does not have predefined norm type."
             norm_type[feature] = action_state_norm_type[base_name]
@@ -458,9 +485,9 @@ class FeatureTransform:
                 start = int(origin_info["start"])
                 end = int(origin_info["end"])
                 if start < 0 or end <= start or source_tensor.shape[-1] < end:
-                    raise ValueError(
-                        f"Feature slice [{start}:{end}] for {target_key!r} exceeds source "
-                        f"{origin_key!r} width {source_tensor.shape[-1]}."
+                    raise FeatureSchemaError(
+                        f"Robot config {self.robot_config_path!r}: feature slice [{start}:{end}] "
+                        f"for {target_key!r} exceeds source {origin_key!r} width {source_tensor.shape[-1]}."
                     )
                 concat_list.append(source_tensor[..., start:end])
             out_item[target_key] = torch.cat(concat_list, dim=-1)
@@ -500,7 +527,6 @@ class FeatureTransform:
             if isinstance(convert_info, list):
                 convert_info = sorted(convert_info, key=lambda x: x["end"])
                 concat_list = []
-                convert_success = True
                 for _convert_info in convert_info:
                     if _convert_info["target_key"] not in item:
                         raise ValueError(
@@ -511,8 +537,7 @@ class FeatureTransform:
                             ..., _convert_info["target_start"] : _convert_info["target_end"]
                         ]
                     )
-                if convert_success:
-                    out_item[target_key] = torch.cat(concat_list, dim=-1)
+                out_item[target_key] = torch.cat(concat_list, dim=-1)
 
         for feature in self.feature_to_keep:
             if feature in item:
@@ -571,6 +596,13 @@ class FeatureTransform:
                 item["raw_states"] = raw_states
             return item
 
+        arm_state = None
+        if (
+            "observation.state.end.position" in self.states
+            and "observation.state.effector.position" in self.states
+        ):
+            arm_state = self._extract_arm_state(item)
+
         batch_dict = self.pad_and_concat(item, w_action)
 
         state = prepare_state(batch_dict, self.model_config.max_state_dim)
@@ -595,7 +627,7 @@ class FeatureTransform:
 
         state_joint_mask = batch_dict["state_joint_mask"]
         assert self.model_config.max_state_dim >= state_joint_mask.shape[-1], (
-            f"max_action_dim is smaller than the state joint dimension: {self.model_config.max_action_dim} < {state_joint_mask.shape[-1]}"
+            f"max_state_dim is smaller than the state joint dimension: {self.model_config.max_state_dim} < {state_joint_mask.shape[-1]}"
         )
         state_joint_mask = F.pad(
             state_joint_mask, (0, self.model_config.max_state_dim - state_joint_mask.shape[-1])
@@ -626,36 +658,41 @@ class FeatureTransform:
             "state_joint_mask": state_joint_mask,
             "action_joint_mask": action_joint_mask,
         }
+        if arm_state is not None:
+            batch_dict["arm_state"] = arm_state
         if raw_states is not None:
             batch_dict["raw_states"] = raw_states
         batch_dict.update(language)
         return batch_dict
 
-    def _split_and_pad_action_feature(self, value, name):
-        width = self.feature_config.joints_max_dim[name]
-        actual_width = value.shape[-1]
-        if actual_width > width:
-            raise ValueError(f"Action feature {name!r} has width {actual_width}, above its reserved width {width}.")
-        if actual_width % 2:
-            raise ValueError(f"Action feature {name!r} must have an even width for two arms.")
-        # Keep a separate arm axis so padding lands in the correct arm's slots.
-        arms = value.unflatten(-1, (2, actual_width // 2))
-        if actual_width == width:
-            return arms
-        return F.pad(arms, (0, (width - actual_width) // 2))
+    def _extract_arm_state(self, item) -> torch.Tensor:
+        """Build per-arm 7D state [2, 7]: [normalized gripper, raw absolute rot6d] for left and right."""
+        end = torch.as_tensor(item["observation.state.end.position"], dtype=torch.float32)
+        eff = torch.as_tensor(item["observation.state.effector.position"], dtype=torch.float32)
+        if end.shape != (18,) or eff.shape != (2,):
+            raise FeatureSchemaError(
+                f"Robot config {self.robot_config_path!r}: 7D per-arm state requires 18D "
+                f"observation.state.end.position and 2D observation.state.effector.position, "
+                f"got {tuple(end.shape)} and {tuple(eff.shape)}."
+            )
+        left = torch.cat([eff[0:1], end[3:9]], dim=-1)
+        right = torch.cat([eff[1:2], end[12:18]], dim=-1)
+        return torch.stack([left, right], dim=0)
 
     def _pack_action_features(self, features, *, empty):
-        """Pack named features in joints order within each arm. Missing features get padding."""
-        parts = [
-            self._split_and_pad_action_feature(features.get(f"action.{name}", empty), name)
-            for name in self.feature_config.joints
-        ]
-        return torch.cat(parts, dim=-1).flatten(-2)
-
-    def _unpack_action_features(self, packed):
-        arm_width = sum(self.action_widths_per_arm)
-        arms = packed[..., :2 * arm_width].unflatten(-1, (2, arm_width))
-        return arms.split(self.action_widths_per_arm, dim=-1)
+        """Pack named features in joints order, tail-padding each reserved slot."""
+        parts = []
+        for name in self.feature_config.joints:
+            value = features.get(f"action.{name}", empty)
+            width = self.feature_config.joints_max_dim[name]
+            actual_width = value.shape[-1]
+            if actual_width > width:
+                raise FeatureSchemaError(
+                    f"Robot config {self.robot_config_path!r}: action feature {name!r} has width "
+                    f"{actual_width}, above its reserved width {width}."
+                )
+            parts.append(F.pad(value, (0, width - actual_width)))
+        return torch.cat(parts, dim=-1)
 
     def prepare_action_prefix(self, observation, action_prefix):
         """Re-anchor absolute native actions and map them to model action space.
@@ -806,20 +843,19 @@ class FeatureTransform:
         assert action_joint_mask.shape[-1] == item["actions"].shape[-1]
 
         state = item["state"][state_joint_mask]
-        action_parts = self._unpack_action_features(item["actions"])
-        action_masks = self._unpack_action_features(action_joint_mask)
-
-        for k, action, mask in zip(self.feature_config.joints, action_parts, action_masks, strict=True):
+        offset = 0
+        for k in self.feature_config.joints:
             state_key = f"observation.state.{k}"
             if state_key in self.states:
                 joint_dim = self._feature_width(state_key)
                 reverse_item[state_key] = state[:joint_dim]
                 state = state[joint_dim:]
-            del state_key
-
             action_key = f"action.{k}"
+            end = offset + self.feature_config.joints_max_dim[k]
             if action_key in self.actions:
-                reverse_item[action_key] = action[..., mask]
+                mask = action_joint_mask[offset:end]
+                reverse_item[action_key] = item["actions"][..., offset:end][..., mask]
+            offset = end
         return reverse_item
 
     def pad_and_concat(self, item, w_action=True):

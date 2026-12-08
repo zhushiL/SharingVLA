@@ -13,14 +13,14 @@ from .policy_utils import create_sinusoidal_pos_embedding
 
 
 class SpatialVisionEncoder(DinoV2):
-    """Multi-view Transformer backbone of the spatial_encoder.
+    """DA3 backbone for paired wrist images.
 
-    Action policy pretraining initializes it from DA3-LARGE weights. The final
-    block attends across both wrists and returns patch features for each view.
+    Returns patch and camera tokens for each wrist with the final local and
+    global features concatenated along the channel dimension.
     """
 
     def __init__(self):
-        super().__init__(name="vitl", out_layers=[23], alt_start=8, qknorm_start=8, rope_start=8, cat_token=False)
+        super().__init__(name="vitl", out_layers=[23], alt_start=8, qknorm_start=8, rope_start=8, cat_token=True)
         self.gradient_checkpointing = False
         self._block_checkpointing_installed = False
         self._checkpointed_block_count = 0
@@ -65,12 +65,17 @@ class SpatialVisionEncoder(DinoV2):
         self._checkpointed_block_count = len(blocks)
         self._block_checkpointing_installed = True
 
-    def forward(self, wrists: Tensor) -> Tensor:
+    def forward(self, wrists: Tensor) -> tuple[Tensor, Tensor]:
         if wrists.ndim != 5 or wrists.shape[1:] != (2, 3, 224, 224):
             raise ValueError("Expected normalized left/right wrist RGB images of shape [B,2,3,224,224].")
         layers, _ = super().forward(wrists)
-        patches, _camera_tokens = layers[0]
-        return patches
+        patches, camera_tokens = layers[0]
+        batch = wrists.shape[0]
+        if patches.shape != (batch, 2, 256, 2048):
+            raise ValueError(f"Expected DA3 patches of shape [{batch},2,256,2048], got {tuple(patches.shape)}.")
+        if camera_tokens.shape != (batch, 2, 2048):
+            raise ValueError(f"Expected DA3 camera tokens of shape [{batch},2,2048], got {tuple(camera_tokens.shape)}.")
+        return patches, camera_tokens
 
 
 def apply_rotary(value, cos, sin):
@@ -175,13 +180,20 @@ class ActionPolicy(nn.Module):
         self.arch = arch
         width = arch.hidden_size
         self.spatial_encoder = SpatialVisionEncoder()
-        # Downsample the paired wrist features before projecting to the action width.
-        self.spatial_projection = nn.Sequential(
-            nn.Conv2d(2048, 2048, kernel_size=3, stride=2, padding=1, bias=False),
-            nn.GroupNorm(32, 2048),
-            nn.SiLU(),
-            nn.Conv2d(2048, width, kernel_size=1),
+        self.spatial_patch_conv = nn.Conv2d(2048, width, kernel_size=2, stride=2, bias=False)
+        self.spatial_patch_norm = nn.RMSNorm(width, eps=arch.rms_norm_eps)
+        self.spatial_camera_proj = nn.Sequential(
+            nn.Linear(2048, width, bias=False),
+            nn.RMSNorm(width, eps=arch.rms_norm_eps),
         )
+        self.spatial_state_proj = nn.Sequential(
+            nn.Linear(7, width, bias=False),
+            nn.SiLU(),
+            nn.Linear(width, width, bias=False),
+            nn.RMSNorm(width, eps=arch.rms_norm_eps),
+        )
+        self.state_mask_token = nn.Embedding(1, width)
+        self.view_embed = nn.Embedding(2, width)
         self.action_in_projection = nn.Linear(config.max_action_dim, width)
         self.time_embedding = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, width))
         self.time_projection = nn.Sequential(nn.SiLU(), nn.Linear(width, 6 * width))
@@ -190,30 +202,54 @@ class ActionPolicy(nn.Module):
         self.output_modulation = nn.Parameter(torch.randn(1, 2, width) / width**0.5)
         self.action_out_projection = nn.Linear(width, config.max_action_dim)
 
-    def encode_spatial_tokens(self, wrist_images):
-        """Run the full spatial_encoder, from the two wrist views to 64 spatial tokens."""
+    def encode_spatial_tokens(self, wrist_images, arm_state, *, apply_state_dropout: bool | None = None):
+        """Return 132 observation tokens in wrist order: [state, cam, 64 patches] per wrist."""
+        batch = wrist_images.shape[0]
+        if arm_state.ndim != 3 or arm_state.shape != (batch, 2, 7):
+            raise ValueError(
+                f"Expected raw per-arm 7D state of shape [{batch},2,7], got {tuple(arm_state.shape)}."
+            )
         spatial_trainable = any(param.requires_grad for param in self.spatial_encoder.parameters())
         if not spatial_trainable:
             with torch.no_grad():
-                patches = self.spatial_encoder(wrist_images)
+                patches, camera_tokens = self.spatial_encoder(wrist_images)
         elif (
             self.gradient_checkpointing
             and self.spatial_encoder.training
             and not getattr(self.spatial_encoder, "_block_checkpointing_installed", False)
         ):
-            patches = checkpoint(self.spatial_encoder, wrist_images, use_reentrant=False)
+            patches, camera_tokens = checkpoint(self.spatial_encoder, wrist_images, use_reentrant=False)
         else:
             prev_ckpt = getattr(self.spatial_encoder, "gradient_checkpointing", False)
             if self.gradient_checkpointing and not prev_ckpt:
                 self.spatial_encoder.gradient_checkpointing = True
             try:
-                patches = self.spatial_encoder(wrist_images)
+                patches, camera_tokens = self.spatial_encoder(wrist_images)
             finally:
                 if self.gradient_checkpointing and not prev_ckpt:
                     self.spatial_encoder.gradient_checkpointing = prev_ckpt
-        # [B, view, patch, channel] -> [B, left_channels + right_channels, H, W]
-        paired = patches.permute(0, 1, 3, 2).reshape(patches.shape[0], 2048, 16, 16)
-        return self.spatial_projection(paired).flatten(2).transpose(1, 2)
+        # Fold views into the batch to apply the same convolution independently.
+        patch_grid = patches.permute(0, 1, 3, 2).reshape(batch * 2, 2048, 16, 16)
+        patch_tokens = self.spatial_patch_conv(patch_grid).flatten(2).transpose(1, 2)
+        patch_tokens = self.spatial_patch_norm(patch_tokens.unflatten(0, (batch, 2)))
+        camera_tokens = self.spatial_camera_proj(camera_tokens).unsqueeze(2)
+        state_tokens = self.spatial_state_proj(
+            arm_state.to(device=patch_tokens.device, dtype=self.spatial_state_proj[0].weight.dtype)
+        ).unsqueeze(2).to(patch_tokens.dtype)
+        drop_prob = self.config.state_dropout
+        dropout_active = self.training if apply_state_dropout is None else bool(apply_state_dropout)
+        if dropout_active or drop_prob >= 1.0:
+            if drop_prob <= 0.0:
+                drop_mask = torch.zeros((batch, 1, 1, 1), dtype=torch.bool, device=state_tokens.device)
+            elif drop_prob >= 1.0:
+                drop_mask = torch.ones((batch, 1, 1, 1), dtype=torch.bool, device=state_tokens.device)
+            else:
+                drop_mask = torch.rand((batch, 1, 1, 1), device=state_tokens.device) < drop_prob
+            mask_token = self.state_mask_token.weight.to(dtype=state_tokens.dtype).view(1, 1, 1, -1)
+            state_tokens = torch.where(drop_mask, mask_token, state_tokens)
+        tokens = torch.cat([state_tokens, camera_tokens, patch_tokens], dim=2)
+        tokens = tokens + self.view_embed.weight[None, :, None, :].to(tokens.dtype)
+        return tokens.flatten(1, 2)
 
     def rotary_embeddings(self, positions, dtype):
         # Compute in FP32 even when parameters are BF16.
@@ -231,7 +267,7 @@ class ActionPolicy(nn.Module):
         prefix_mask=None,
         position_start=None,
     ):
-        """Precompute invariant 18-layer KV caches for the 64 spatial tokens once per ODE solve."""
+        """Precompute invariant 18-layer KV caches for the 132 observation tokens once per ODE solve."""
         dtype = self.action_in_projection.weight.dtype
         spatial_hidden = spatial_tokens.to(dtype)
         batch, spatial_length, width = spatial_hidden.shape
