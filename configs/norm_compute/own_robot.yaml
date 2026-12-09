@@ -3,7 +3,7 @@
 data:
   # ---- 数据集与原生字段映射 ----
   data_name: own_robot
-  robot_name: own_robot
+  robot_name: 
   train_path: ./data/bi_rebot_09_pick_and_place
   robot_config_root: configs/robot_configs
 

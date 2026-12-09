@@ -167,8 +167,8 @@ class PolicyPreprocessMixin:
         )
 
         actions_cpu = actions.to(dtype=torch.float32, device="cpu")
-        delta_time = time.perf_counter() - s1
-        logger.info("sample_actions batch=%s cost %.3f s", actions_cpu.shape[0], delta_time)
+        delta_time_ms = (time.perf_counter() - s1) * 1000.0
+        logger.info("sample_actions batch=%s cost %.0f ms", actions_cpu.shape[0], delta_time_ms)
         return actions_cpu
 
 class InferenceModel(PolicyPreprocessMixin, VLAModel):
